@@ -2,4 +2,5 @@
 
 Linelists, molecular data, and spectral utilities.
 
-- [GitHub](https://github.com/PlanetesLAB/spectre/).
+- [API documentation](https://docs.planeteslab.org/spectre/)
+- [GitHub](https://github.com/PlanetesLAB/spectre/)
