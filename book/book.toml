@@ -1,0 +1,11 @@
+[book]
+title = "spectre"
+language = "en"
+
+[build]
+build-dir = "../target/book"
+
+[output.html]
+site-url = "/spectre/"
+
+[preprocessor.katex]
