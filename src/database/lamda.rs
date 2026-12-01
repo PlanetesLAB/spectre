@@ -2,12 +2,31 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
+use std::num::{ParseFloatError, ParseIntError};
 use std::path::Path;
 
-use crate::errors::database::LAMDAError;
+use thiserror::Error;
+
 use crate::io::skip_line;
+
+/// Errors returned when reading a LAMDA file.
+#[derive(Debug, Error)]
+pub enum LAMDAError {
+    #[error("IO error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("Parse error: {0}")]
+    ParseError(String),
+
+    #[error("Integer parse error: {0}")]
+    ParseInt(#[from] ParseIntError),
+
+    #[error("Float parse error: {0}")]
+    ParseFloat(#[from] ParseFloatError),
+}
 
 #[derive(Debug, Clone)]
 pub struct Level {

@@ -1,7 +1,7 @@
 //! Example of reading a LAMDA database
 
-use spectre::errors::database::LAMDAError;
-use spectre::lamda::LAMDAData;
+use spectre::database::lamda::LAMDAData;
+use spectre::database::lamda::LAMDAError;
 
 fn main() -> Result<(), LAMDAError> {
     let molecule = LAMDAData::from_path(
