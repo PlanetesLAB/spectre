@@ -1,6 +1,6 @@
 [package]
 name = "spectre"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 documentation = "https://docs.planeteslab.org/spectre/"
 
@@ -8,7 +8,7 @@ documentation = "https://docs.planeteslab.org/spectre/"
 codata = "0.2.2"
 reqwest = { version = "0.13.5", optional = true }
 thiserror = "2.0.21"
-url = { version = "2.5.8", optional = true }
+url = { version = "2.5.9", optional = true }
 
 [features]
 # The Splatalogue client, with its HTTP dependencies.
