@@ -100,6 +100,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "codata"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d8e9131dbfabf50ec8d168c4a9c64c5d65fb5b9fccd4008add89e36a4ec1fd7"
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1079,6 +1085,7 @@ dependencies = [
 name = "spectre"
 version = "0.6.0"
 dependencies = [
+ "codata",
  "reqwest",
  "thiserror",
  "url",

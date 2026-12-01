@@ -10,6 +10,7 @@ use std::path::Path;
 
 use thiserror::Error;
 
+use crate::database::{Energy, Level};
 use crate::io::skip_line;
 
 /// Errors returned when reading a LAMDA file.
@@ -28,14 +29,11 @@ pub enum LAMDAError {
     ParseFloat(#[from] ParseFloatError),
 }
 
+/// Catalogue identifiers and quantum numbers for one LAMDA level.
 #[derive(Debug, Clone)]
-pub struct Level {
+pub struct LevelMetadata {
     /// ID of the level
     pub id: usize,
-    /// Energy of the level in cm^-1
-    pub energy: f64,
-    ///  Statistical weight (degeneracy) of the level, g = (2J + 1) * `symmetry_factor`
-    pub weight: f64,
     /// Total angular momentum quantum number of the level.
     pub j: usize,
     /// Quantum numbers of the level as written in the file, without quotes.
@@ -83,12 +81,25 @@ pub struct CollSet {
 pub struct LAMDAData {
     pub name: String,
     pub weight: f64,
-    pub levels: Vec<Level>,
+    levels: Vec<Level>,
+    level_metadata: Vec<LevelMetadata>,
     pub radset: Vec<RadTransition>,
     pub collsets: HashMap<String, CollSet>,
 }
 
 impl LAMDAData {
+    /// Physical levels in file order.
+    #[must_use]
+    pub fn levels(&self) -> &[Level] {
+        &self.levels
+    }
+
+    /// Catalogue metadata in the same order as [`Self::levels`].
+    #[must_use]
+    pub fn level_metadata(&self) -> &[LevelMetadata] {
+        &self.level_metadata
+    }
+
     /// Parse a LAMDA database from a [`BufRead`] reader.
     ///
     /// # Errors
@@ -123,6 +134,7 @@ impl LAMDAData {
         let level_count: usize = buf.trim().parse()?;
 
         let mut levels = Vec::with_capacity(level_count);
+        let mut level_metadata = Vec::with_capacity(level_count);
 
         // Energy levels
         skip_line(&mut reader, &mut buf)?;
@@ -157,12 +169,10 @@ impl LAMDAData {
                 .join(" ");
 
             levels.push(Level {
-                id,
-                energy,
+                energy: Energy::from_wavenumber_cm_inv(energy),
                 weight,
-                j,
-                label,
             });
+            level_metadata.push(LevelMetadata { id, j, label });
         }
 
         // Number of radiative transitions
@@ -373,6 +383,7 @@ impl LAMDAData {
             name: molecule_name,
             weight: molecule_weight,
             levels,
+            level_metadata,
             radset,
             collsets,
         })

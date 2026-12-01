@@ -5,6 +5,7 @@ edition = "2024"
 documentation = "https://docs.planeteslab.org/spectre/"
 
 [dependencies]
+codata = "0.2.2"
 reqwest = { version = "0.13.5", optional = true }
 thiserror = "2.0.21"
 url = { version = "2.5.8", optional = true }
