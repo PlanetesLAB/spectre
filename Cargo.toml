@@ -9,8 +9,14 @@ codata = "0.2.2"
 planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.12.0" }
 reqwest = { version = "0.13.5", optional = true }
 thiserror = "2.0.21"
+tokio = { version = "1", features = ["rt"], optional = true }
 url = { version = "2.5.9", optional = true }
 
 [features]
-# The Splatalogue client, with its HTTP dependencies.
-splatalogue = ["dep:reqwest", "dep:url"]
+# The spectre binary and its network query dependencies.
+cli = ["dep:reqwest", "dep:tokio", "dep:url"]
+
+[[bin]]
+name = "spectre"
+path = "src/bin/spectre.rs"
+required-features = ["cli"]

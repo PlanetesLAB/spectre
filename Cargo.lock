@@ -1231,6 +1231,7 @@ dependencies = [
  "planetes-ext",
  "reqwest",
  "thiserror",
+ "tokio",
  "url",
 ]
 
