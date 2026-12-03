@@ -8,10 +8,10 @@ use std::io::BufReader;
 use std::num::{ParseFloatError, ParseIntError};
 use std::path::Path;
 
+use planetes_ext::io::skip_line;
 use thiserror::Error;
 
 use crate::database::{Energy, Level};
-use crate::io::skip_line;
 
 /// Errors returned when reading a LAMDA file.
 #[derive(Debug, Error)]
@@ -50,9 +50,11 @@ pub struct RadTransition {
     pub low: usize,
     /// Einstein A coefficient (s^-1)
     pub einst_a: f64,
-    /// Frequency of the transition (GHz)
+    /// Rest frequency (GHz), derived from the level-energy difference if omitted.
     pub freq: f64,
-    /// Energy of the transition in (K)
+    /// Whether the file supplied the frequency explicitly.
+    pub frequency_is_tabulated: bool,
+    /// Upper-level energy (K), taken from the levels table if omitted.
     pub energy: f64,
 }
 
@@ -151,6 +153,12 @@ impl LAMDAData {
                 .next()
                 .ok_or_else(|| LAMDAError::ParseError("Missing level ID".into()))?
                 .parse()?;
+            let expected_id = levels.len() + 1;
+            if id != expected_id {
+                return Err(LAMDAError::ParseError(format!(
+                    "expected level ID {expected_id}, found {id}"
+                )));
+            }
             let energy: f64 = fields
                 .next()
                 .ok_or_else(|| LAMDAError::ParseError("Missing level energy".into()))?
@@ -185,7 +193,7 @@ impl LAMDAData {
         }
         let rad_transition_count: usize = buf.trim().parse()?;
 
-        let mut radset = Vec::with_capacity(level_count);
+        let mut radset = Vec::new();
 
         // Radiative transitions
         skip_line(&mut reader, &mut buf)?;
@@ -197,7 +205,8 @@ impl LAMDAData {
                 ));
             }
 
-            let mut fields = buf.split_whitespace();
+            let line = buf.split_once('!').map_or(buf.as_str(), |(line, _)| line);
+            let mut fields = line.split_whitespace();
 
             let id: usize = fields
                 .next()
@@ -215,14 +224,8 @@ impl LAMDAData {
                 .next()
                 .ok_or_else(|| LAMDAError::ParseError("Missing Einstein A coefficient".into()))?
                 .parse()?;
-            let freq: f64 = fields
-                .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing frequency".into()))?
-                .parse()?;
-            let energy: f64 = fields
-                .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing energy".into()))?
-                .parse()?;
+            let tabulated_frequency = fields.next().map(str::parse).transpose()?;
+            let tabulated_upper_energy = fields.next().map(str::parse).transpose()?;
 
             if !(1..=level_count).contains(&upper_level)
                 || !(1..=level_count).contains(&lower_level)
@@ -232,13 +235,31 @@ impl LAMDAData {
                 )));
             }
 
+            let upper_energy = levels[upper_level - 1].energy;
+            let freq = match tabulated_frequency {
+                Some(freq) => freq,
+                None => {
+                    let lower_energy = levels[lower_level - 1].energy;
+                    let gap =
+                        upper_energy.as_wavenumber_cm_inv() - lower_energy.as_wavenumber_cm_inv();
+                    let freq = gap * (codata::SPEED_OF_LIGHT_IN_VACUUM_CGS * 1e-9);
+                    if !freq.is_finite() || freq <= 0.0 {
+                        return Err(LAMDAError::ParseError(format!(
+                            "cannot derive a positive frequency for radiative transition {id}"
+                        )));
+                    }
+                    freq
+                }
+            };
+
             radset.push(RadTransition {
                 id,
                 up: upper_level,
                 low: lower_level,
                 einst_a,
                 freq,
-                energy,
+                frequency_is_tabulated: tabulated_frequency.is_some(),
+                energy: tabulated_upper_energy.unwrap_or_else(|| upper_energy.as_kelvin()),
             });
         }
 
@@ -397,5 +418,77 @@ impl LAMDAData {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         Self::from_reader(reader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LAMDAData, LAMDAError};
+
+    const LEVELS: &str = "\
+!MOLECULE
+X
+!MOLECULAR WEIGHT
+28.0
+!NUMBER OF ENERGY LEVELS
+2
+!LEVEL + ENERGIES(cm^-1) + WEIGHT + J
+1 1.0 1.0 0
+2 3.0 3.0 1
+";
+
+    fn read_lines(rows: &str) -> Result<LAMDAData, LAMDAError> {
+        let count = rows.lines().count();
+        let file =
+            format!("{LEVELS}!NUMBER OF RADIATIVE TRANSITIONS\n{count}\n!TRANSITIONS\n{rows}");
+        LAMDAData::from_reader(file.as_bytes())
+    }
+
+    #[test]
+    fn reads_radiative_rows_with_optional_columns() {
+        let data = read_lines(
+            "1 2 1 4.251e-05! comment\n2 2 1 4.251e-05 60.0\n3 2 1 4.251e-05 60.1 4.32\n",
+        )
+        .unwrap();
+        let upper_energy = data.levels()[1].energy.as_kelvin();
+        let [derived, frequency_only, tabulated] = data.radset.as_slice() else {
+            panic!("expected three radiative transitions");
+        };
+
+        assert!(data.collsets.is_empty());
+        assert!(!derived.frequency_is_tabulated);
+        assert!((derived.freq - 59.958_491_6).abs() < 1e-9);
+        assert_eq!(derived.energy, upper_energy);
+        assert!(frequency_only.frequency_is_tabulated);
+        assert_eq!(frequency_only.freq, 60.0);
+        assert_eq!(frequency_only.energy, upper_energy);
+        assert!(tabulated.frequency_is_tabulated);
+        assert_eq!(tabulated.freq, 60.1);
+        assert_eq!(tabulated.energy, 4.32);
+    }
+
+    #[test]
+    fn rejects_invalid_level_references() {
+        for row in ["1 3 1 4.251e-05\n", "1 2 0 4.251e-05\n"] {
+            let error = read_lines(row).unwrap_err();
+            assert!(error.to_string().contains("refers to a level outside"));
+        }
+
+        let levels = LEVELS.replace("2 3.0 3.0 1", "1 3.0 3.0 1");
+        let error = LAMDAData::from_reader(levels.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("expected level ID 2, found 1"));
+    }
+
+    #[test]
+    fn rejects_invalid_frequency_input() {
+        let error = read_lines("1 1 2 4.251e-05\n").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot derive a positive frequency")
+        );
+
+        let error = read_lines("1 2 1 4.251e-05 missing\n").unwrap_err();
+        assert!(matches!(error, LAMDAError::ParseFloat(_)));
     }
 }
