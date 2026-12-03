@@ -82,21 +82,39 @@ pub(super) enum Format {
 }
 
 pub(super) fn read(reader: impl BufRead, format: Format) -> Result<Vec<CatalogLine>, CatalogError> {
-    let mut catalog = Vec::new();
+    records(reader, format).collect()
+}
+
+pub(super) fn records(
+    reader: impl BufRead,
+    format: Format,
+) -> impl Iterator<Item = Result<CatalogLine, CatalogError>> {
     let mut first_record = true;
-    for (index, result) in reader.lines().enumerate() {
-        let line = index + 1;
-        let record = result.map_err(|source| CatalogError::Read { line, source })?;
-        if record.trim().is_empty() {
-            continue;
-        }
-        let is_title = first_record && matches!(format, Format::Jpl) && is_jpl_title(&record);
-        first_record = false;
-        if !is_title {
-            catalog.push(parse_record(&record, line, format)?);
-        }
-    }
-    Ok(catalog)
+    reader
+        .split(b'\n')
+        .enumerate()
+        .filter_map(move |(index, result)| {
+            let line = index + 1;
+            let bytes = match result {
+                Ok(bytes) => bytes,
+                Err(source) => return Some(Err(CatalogError::Read { line, source })),
+            };
+            let bytes = bytes.strip_suffix(b"\r").unwrap_or(&bytes);
+            let Ok(record) = std::str::from_utf8(bytes) else {
+                first_record = false;
+                return Some(Err(invalid_field(
+                    line,
+                    "record",
+                    &String::from_utf8_lossy(bytes),
+                )));
+            };
+            if record.trim().is_empty() {
+                return None;
+            }
+            let is_title = first_record && matches!(format, Format::Jpl) && is_jpl_title(record);
+            first_record = false;
+            (!is_title).then(|| parse_record(record, line, format))
+        })
 }
 
 pub(super) fn read_path(path: &Path, format: Format) -> Result<Vec<CatalogLine>, CatalogError> {
@@ -258,7 +276,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let record = &lines[0];
         assert_eq!(record.frequency_unit, FrequencyUnit::Megahertz);
-        assert_eq!(record.frequency_mhz(), 207_335.1934);
+        assert_eq!(record.frequency_mhz(), 207_335.193_4);
         assert_eq!(record.upper_degeneracy, Some(21));
         assert_eq!(record.species_tag(), 18_005);
         assert_eq!(record.quantum_number_format, 1404);
@@ -275,7 +293,7 @@ mod tests {
         assert_eq!(record.frequency, 1.0);
         assert_eq!(record.frequency_uncertainty, 0.0002);
         assert_eq!(record.frequency_unit, FrequencyUnit::WavenumberCmInv);
-        assert!((record.frequency_mhz() - 29_979.2458).abs() < 1e-9);
+        assert!((record.frequency_mhz() - 29_979.245_8).abs() < 1e-9);
         assert_eq!(record.upper_degeneracy, Some(1_000));
         assert_eq!(record.quantum_numbers, quanta);
 
@@ -307,5 +325,32 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cdms_audit_preserves_valid_rows_on_either_side_of_rejected_rows() {
+        let mut catalog = format!("{CDMS_NO}\nshort row\n").into_bytes();
+        catalog.extend_from_slice(b"\xff\n");
+        catalog.extend_from_slice(CDMS_NO.as_bytes());
+
+        let report = cdms::read_report(catalog.as_slice(), FrequencyUnit::Megahertz).unwrap();
+        assert_eq!(report.lines.len(), 2);
+        assert_eq!(report.lines[0], report.lines[1]);
+        assert!(matches!(
+            report.rejected.as_slice(),
+            [
+                CatalogError::Field {
+                    line: 2,
+                    field: "FREQ",
+                    ..
+                },
+                CatalogError::Field {
+                    line: 3,
+                    field: "record",
+                    ..
+                }
+            ]
+        ));
+        assert!(cdms::read(catalog.as_slice(), FrequencyUnit::Megahertz).is_err());
     }
 }
