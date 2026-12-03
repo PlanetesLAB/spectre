@@ -4,6 +4,7 @@ pub mod cdms;
 pub mod hitran;
 pub mod jpl;
 pub mod lamda;
+mod spcat;
 
 /// Level energy relative to the source's energy zero, stored as $E/(hc)$.
 #[derive(Clone, Copy, Debug, PartialEq)]

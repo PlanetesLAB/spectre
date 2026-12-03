@@ -1,0 +1,311 @@
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use thiserror::Error;
+
+use super::Energy;
+
+/// Unit of the line position and its uncertainty in a catalog file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrequencyUnit {
+    Megahertz,
+    WavenumberCmInv,
+}
+
+/// A transition in a published CDMS or JPL line catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogLine {
+    /// Rest frequency or vacuum wavenumber, in [`Self::frequency_unit`].
+    pub frequency: f64,
+    /// Estimated or experimental uncertainty, in [`Self::frequency_unit`].
+    pub frequency_uncertainty: f64,
+    pub frequency_unit: FrequencyUnit,
+    /// Raw `LGINT` field. Usually log10 of the integrated intensity at 300 K
+    /// in nm² MHz. Check the entry metadata for CDMS line-strength catalogs.
+    pub lgint: f64,
+    /// Degrees of freedom for the rotational partition function.
+    pub degrees_of_freedom: u8,
+    pub lower_energy: Energy,
+    /// Upper-state statistical weight, or `None` for a catalog overflow marker.
+    pub upper_degeneracy: Option<u16>,
+    /// Catalog species tag. A negative sign marks a laboratory measurement.
+    pub signed_tag: i32,
+    /// `QNFMT` code describing the quantum numbers in the record.
+    pub quantum_number_format: u16,
+    /// The quantum-number tail exactly as supplied, including padding.
+    pub quantum_numbers: String,
+}
+
+impl CatalogLine {
+    /// Rest frequency in MHz.
+    #[must_use]
+    pub fn frequency_mhz(&self) -> f64 {
+        match self.frequency_unit {
+            FrequencyUnit::Megahertz => self.frequency,
+            FrequencyUnit::WavenumberCmInv => {
+                self.frequency * (codata::SPEED_OF_LIGHT_IN_VACUUM_CGS / 1e6)
+            }
+        }
+    }
+
+    /// Species identifier independent of the laboratory-measurement flag.
+    #[must_use]
+    pub const fn species_tag(&self) -> u32 {
+        self.signed_tag.unsigned_abs()
+    }
+}
+
+/// Errors returned when reading a CDMS or JPL catalog.
+#[derive(Debug, Error)]
+pub enum CatalogError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("could not read line {line}: {source}")]
+    Read { line: usize, source: io::Error },
+    #[error("line {line}: invalid {field} field {value:?}")]
+    Field {
+        line: usize,
+        field: &'static str,
+        value: String,
+    },
+    #[error("{}: {source}", path.display())]
+    File { path: PathBuf, source: Box<Self> },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Format {
+    Cdms(FrequencyUnit),
+    Jpl,
+}
+
+pub(super) fn read(reader: impl BufRead, format: Format) -> Result<Vec<CatalogLine>, CatalogError> {
+    let mut catalog = Vec::new();
+    let mut first_record = true;
+    for (index, result) in reader.lines().enumerate() {
+        let line = index + 1;
+        let record = result.map_err(|source| CatalogError::Read { line, source })?;
+        if record.trim().is_empty() {
+            continue;
+        }
+        let is_title = first_record && matches!(format, Format::Jpl) && is_jpl_title(&record);
+        first_record = false;
+        if !is_title {
+            catalog.push(parse_record(&record, line, format)?);
+        }
+    }
+    Ok(catalog)
+}
+
+pub(super) fn read_path(path: &Path, format: Format) -> Result<Vec<CatalogLine>, CatalogError> {
+    File::open(path)
+        .map_err(CatalogError::Io)
+        .and_then(|file| read(BufReader::new(file), format))
+        .map_err(|source| CatalogError::File {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
+}
+
+fn is_jpl_title(record: &str) -> bool {
+    let Some(rest) = record.strip_prefix("             ") else {
+        return false;
+    };
+    let Some((tag, name)) = rest.trim_start().split_once(char::is_whitespace) else {
+        return false;
+    };
+    (4..=6).contains(&tag.len())
+        && tag.bytes().all(|byte| byte.is_ascii_digit())
+        && name
+            .trim_start()
+            .starts_with(|c: char| c.is_ascii_alphabetic())
+}
+
+fn parse_record(record: &str, line: usize, format: Format) -> Result<CatalogLine, CatalogError> {
+    if !record
+        .bytes()
+        .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+    {
+        return Err(invalid_field(line, "record", record));
+    }
+
+    let frequency = parse_float(record, 0..13, line, "FREQ")?;
+    let frequency_uncertainty = parse_float(record, 13..21, line, "ERR")?;
+    let lgint = parse_float(record, 21..29, line, "LGINT")?;
+    let degrees_of_freedom = parse_field(record, 29..31, line, "DR")?;
+    let lower_energy = Energy::from_wavenumber_cm_inv(parse_float(record, 31..41, line, "ELO")?);
+    let upper_degeneracy = parse_degeneracy(record.get(41..44).unwrap_or_default().trim(), line)?;
+    let signed_tag = parse_field(record, 44..51, line, "TAG")?;
+    let quantum_number_format = parse_field(record, 51..55, line, "QNFMT")?;
+    let quantum_numbers = &record[55..];
+
+    let frequency_unit = match format {
+        Format::Cdms(unit) => unit,
+        Format::Jpl => {
+            // Standard JPL records have six two-character slots per state.
+            if quantum_numbers
+                .get(24..)
+                .is_some_and(|tail| !tail.trim().is_empty())
+            {
+                return Err(invalid_field(line, "quantum numbers", quantum_numbers));
+            }
+            FrequencyUnit::Megahertz
+        }
+    };
+
+    Ok(CatalogLine {
+        frequency,
+        frequency_uncertainty,
+        frequency_unit,
+        lgint,
+        degrees_of_freedom,
+        lower_energy,
+        upper_degeneracy,
+        signed_tag,
+        quantum_number_format,
+        quantum_numbers: quantum_numbers.to_owned(),
+    })
+}
+
+fn parse_field<T: FromStr>(
+    record: &str,
+    columns: Range<usize>,
+    line: usize,
+    field: &'static str,
+) -> Result<T, CatalogError> {
+    let value = record.get(columns).unwrap_or_default().trim();
+    value.parse().map_err(|_| invalid_field(line, field, value))
+}
+
+fn parse_float(
+    record: &str,
+    columns: Range<usize>,
+    line: usize,
+    field: &'static str,
+) -> Result<f64, CatalogError> {
+    let value: f64 = parse_field(record, columns.clone(), line, field)?;
+    if !value.is_finite() {
+        return Err(invalid_field(line, field, record[columns].trim()));
+    }
+    Ok(value)
+}
+
+fn parse_degeneracy(value: &str, line: usize) -> Result<Option<u16>, CatalogError> {
+    match value.as_bytes() {
+        b"***" => Ok(None),
+        [letter @ b'A'..=b'Z', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] => {
+            let hundreds = u16::from(letter - b'A') + 10;
+            Ok(Some(
+                100 * hundreds + 10 * u16::from(tens - b'0') + u16::from(ones - b'0'),
+            ))
+        }
+        _ => value
+            .parse()
+            .map(Some)
+            .map_err(|_| invalid_field(line, "GUP", value)),
+    }
+}
+
+fn invalid_field(line: usize, field: &'static str, value: &str) -> CatalogError {
+    CatalogError::Field {
+        line,
+        field,
+        value: value.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::database::{cdms, jpl};
+
+    use super::{CatalogError, FrequencyUnit};
+
+    // First record of Scorpia's NO_v0.cat.
+    const CDMS_NO: &str = concat!(
+        "       0.6120  0.0010-16.4162 2  124.9127  4 -30517 234",
+        " 1 1 2 2     1-1 2 2     ",
+    );
+
+    // Title and first record of Scorpia's H2O_v_jpl.dat.
+    const JPL_TITLE: &str = "              18005  H2O v2,2v2,v ";
+    const JPL_WATER: &str = concat!(
+        "  207335.1934  0.7176-13.9305 3 5169.0392 21  180051404",
+        "10 3 8 4    10 3 7 3     ",
+    );
+
+    #[test]
+    fn reads_cdms_fields_without_splitting_adjacent_values() {
+        let lines = cdms::read(CDMS_NO.as_bytes(), FrequencyUnit::Megahertz).unwrap();
+        let record = &lines[0];
+        assert_eq!(record.frequency_mhz(), 0.6120);
+        assert_eq!(record.frequency_uncertainty, 0.0010);
+        assert_eq!(record.lgint, -16.4162);
+        assert_eq!(record.degrees_of_freedom, 2);
+        assert_eq!(record.lower_energy.as_wavenumber_cm_inv(), 124.9127);
+        assert_eq!(record.upper_degeneracy, Some(4));
+        assert_eq!(record.signed_tag, -30_517);
+        assert_eq!(record.species_tag(), 30_517);
+        assert_eq!(record.quantum_number_format, 234);
+        assert_eq!(record.quantum_numbers, " 1 1 2 2     1-1 2 2     ");
+    }
+
+    #[test]
+    fn reads_jpl_title_and_trimmed_card_with_crlf() {
+        let catalog = format!("\r\n{JPL_TITLE}\r\n{}\r\n", JPL_WATER.trim_end());
+        let lines = jpl::read(catalog.as_bytes()).unwrap();
+        assert_eq!(lines.len(), 1);
+        let record = &lines[0];
+        assert_eq!(record.frequency_unit, FrequencyUnit::Megahertz);
+        assert_eq!(record.frequency_mhz(), 207_335.1934);
+        assert_eq!(record.upper_degeneracy, Some(21));
+        assert_eq!(record.species_tag(), 18_005);
+        assert_eq!(record.quantum_number_format, 1404);
+        assert_eq!(record.quantum_numbers, "10 3 8 4    10 3 7 3");
+    }
+
+    #[test]
+    fn preserves_extended_cdms_quantum_numbers_in_wavenumber_files() {
+        // Synthetic extension with seven slots per state, including encoded numbers.
+        let quanta = concat!("A0 1**-1 2 3 4", "z9   0 2 3 4 5");
+        let row = format!("       1.0000  0.0002 -5.0000 3    3.0000A00 -285281407{quanta}");
+        let lines = cdms::read(row.as_bytes(), FrequencyUnit::WavenumberCmInv).unwrap();
+        let record = &lines[0];
+        assert_eq!(record.frequency, 1.0);
+        assert_eq!(record.frequency_uncertainty, 0.0002);
+        assert_eq!(record.frequency_unit, FrequencyUnit::WavenumberCmInv);
+        assert!((record.frequency_mhz() - 29_979.2458).abs() < 1e-9);
+        assert_eq!(record.upper_degeneracy, Some(1_000));
+        assert_eq!(record.quantum_numbers, quanta);
+
+        let overflow = row.replace("A00", "***");
+        let lines = cdms::read(overflow.as_bytes(), FrequencyUnit::WavenumberCmInv).unwrap();
+        assert_eq!(lines[0].upper_degeneracy, None);
+    }
+
+    #[test]
+    fn reports_fields_on_their_original_line_numbers() {
+        let catalog = format!("{JPL_TITLE}\n\n{JPL_WATER}\n{}", &JPL_WATER[..50]);
+        let error = jpl::read(catalog.as_bytes()).unwrap_err();
+        assert!(matches!(
+            error,
+            CatalogError::Field {
+                line: 4,
+                field: "TAG",
+                ..
+            }
+        ));
+
+        let catalog = format!("{CDMS_NO}\n{}", CDMS_NO.replacen("0.6120", "   NaN", 1));
+        let error = cdms::read(catalog.as_bytes(), FrequencyUnit::Megahertz).unwrap_err();
+        assert!(matches!(
+            error,
+            CatalogError::Field {
+                line: 2,
+                field: "FREQ",
+                ..
+            }
+        ));
+    }
+}
