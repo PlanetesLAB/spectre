@@ -421,7 +421,8 @@ impl LAMDAData {
 
 #[cfg(test)]
 mod tests {
-    use super::{LAMDAData, LAMDAError};
+    use super::LAMDAData;
+    use super::LAMDAError;
 
     const LEVELS: &str = "\
 !MOLECULE

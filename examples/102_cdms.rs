@@ -3,7 +3,8 @@
 use std::env;
 use std::error::Error;
 
-use spectre::database::cdms::{self, FrequencyUnit};
+use spectre::database::cdms;
+use spectre::database::cdms::FrequencyUnit;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = env::args_os()

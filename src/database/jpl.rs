@@ -3,9 +3,11 @@
 use std::io::BufRead;
 use std::path::Path;
 
-pub use super::spcat::{CatalogError, CatalogLine, FrequencyUnit};
+pub use super::spcat::CatalogLine;
+pub use super::spcat::{CatalogError, FrequencyUnit};
 
-use super::spcat::{self, Format};
+use super::spcat;
+use super::spcat::Format;
 
 /// Read a JPL catalog in file order. Frequencies and uncertainties are in MHz.
 ///

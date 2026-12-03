@@ -3,14 +3,19 @@
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufWriter, Write};
+use std::io;
+use std::io::BufWriter;
+use std::io::Write;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use spectre::database::lida::{self, Quantity, Spectrum};
 use url::Url;
+
+use spectre::database::lida;
+use spectre::database::lida::Quantity;
+use spectre::database::lida::Spectrum;
 
 const LIDA_HOST: &str = "icedb.strw.leidenuniv.nl";
 const USAGE: &str = "Usage: spectre query lida <absorbance|n|k> <FILENAME|PATH|URL> [MIN_CM_INV MAX_CM_INV]\n\
@@ -166,7 +171,8 @@ fn download_lida(source: &str, quantity: Quantity) -> Result<Spectrum, Box<dyn E
 
 #[cfg(test)]
 mod tests {
-    use super::{Quantity, lida_filename_url};
+    use super::Quantity;
+    use super::lida_filename_url;
 
     #[test]
     fn resolves_published_lida_filenames() {

@@ -1,7 +1,9 @@
 //! Reader for the [traditional HITRAN 160-column format](https://hitran.org/docs/definitions-and-units/).
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -162,7 +164,8 @@ fn parse_record(record: &str, line: usize) -> Result<Transition, HitranError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HitranError, read, transitions};
+    use super::HitranError;
+    use super::{read, transitions};
 
     // First water line in Astroquery's HITRAN test data.
     const WATER: &str = concat!(

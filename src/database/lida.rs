@@ -1,7 +1,9 @@
 //! Readers for text exports from the [Leiden Ice Database for Astrochemistry](https://icedb.strw.leidenuniv.nl/).
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -103,7 +105,9 @@ pub fn read_path(path: impl AsRef<Path>, quantity: Quantity) -> Result<Spectrum,
 
 #[cfg(test)]
 mod tests {
-    use super::{LidaError, Quantity, Sample, read};
+    use super::Sample;
+    use super::read;
+    use super::{LidaError, Quantity};
 
     #[test]
     fn preserves_negative_absorbance_and_sample_order() {

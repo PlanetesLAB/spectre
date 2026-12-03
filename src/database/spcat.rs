@@ -1,5 +1,7 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -236,7 +238,8 @@ fn invalid_field(line: usize, field: &'static str, value: &str) -> CatalogError 
 
 #[cfg(test)]
 mod tests {
-    use crate::database::{cdms, jpl};
+    use crate::database::cdms;
+    use crate::database::jpl;
 
     use super::{CatalogError, FrequencyUnit};
 
