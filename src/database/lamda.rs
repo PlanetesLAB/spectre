@@ -236,20 +236,18 @@ impl LAMDAData {
             }
 
             let upper_energy = levels[upper_level - 1].energy;
-            let freq = match tabulated_frequency {
-                Some(freq) => freq,
-                None => {
-                    let lower_energy = levels[lower_level - 1].energy;
-                    let gap =
-                        upper_energy.as_wavenumber_cm_inv() - lower_energy.as_wavenumber_cm_inv();
-                    let freq = gap * (codata::SPEED_OF_LIGHT_IN_VACUUM_CGS * 1e-9);
-                    if !freq.is_finite() || freq <= 0.0 {
-                        return Err(LAMDAError::ParseError(format!(
-                            "cannot derive a positive frequency for radiative transition {id}"
-                        )));
-                    }
-                    freq
+            let freq = if let Some(freq) = tabulated_frequency {
+                freq
+            } else {
+                let lower_energy = levels[lower_level - 1].energy;
+                let gap = upper_energy.as_wavenumber_cm_inv() - lower_energy.as_wavenumber_cm_inv();
+                let freq = gap * (codata::SPEED_OF_LIGHT_IN_VACUUM_CGS * 1e-9);
+                if !freq.is_finite() || freq <= 0.0 {
+                    return Err(LAMDAError::ParseError(format!(
+                        "cannot derive a positive frequency for radiative transition {id}"
+                    )));
                 }
+                freq
             };
 
             radset.push(RadTransition {
