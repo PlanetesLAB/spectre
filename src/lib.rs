@@ -1,4 +1,4 @@
-//! Readers and utilities for spectroscopic data used by `PlanetesLAB` projects such as Scorpia.
+//! Readers and analysis utilities for spectroscopic and disk imaging data used by `PlanetesLAB` projects.
 //!
 //! Enable the `cli` feature to build the `spectre` query tool.
 
@@ -6,6 +6,6 @@
     html_logo_url = "https://raw.githubusercontent.com/PlanetesLAB/release-workflows/refs/heads/main/rustdoc-logo.jpg"
 )]
 
+pub mod beam;
 pub mod constants;
 pub mod database;
-pub mod errors;
