@@ -6,7 +6,7 @@
 use std::io::BufRead;
 use std::path::Path;
 
-pub use super::spcat::CatalogLine;
+pub use super::spcat::{CatalogEntry, CatalogLine};
 pub use super::spcat::{CatalogError, FrequencyUnit};
 
 use super::spcat;
@@ -59,4 +59,28 @@ pub fn read_path(
     unit: FrequencyUnit,
 ) -> Result<Vec<CatalogLine>, CatalogError> {
     spcat::read_path(path.as_ref(), Format::Cdms(unit))
+}
+
+/// Read species metadata and tabulated partition functions from a CDMS `partition_function.html`
+/// document or its extracted plain-text table.
+///
+/// Values are tabulated as $\log_{10} Q(T)$ at
+/// $T \in \{1000, 500, 300, 225, 150, 75, 37.5, 18.75, 9.375, 5.0, 2.725\}\ \mathrm{K}$,
+/// omitting missing `---` entries for each species.
+///
+/// # Errors
+/// Returns an error on an I/O failure or a malformed table row.
+pub fn read_partition_functions(reader: impl BufRead) -> Result<Vec<CatalogEntry>, CatalogError> {
+    spcat::read_cdms_partition_functions(reader)
+}
+
+/// Read species metadata and tabulated partition functions from a local CDMS
+/// `partition_function.html` or plain-text file.
+///
+/// # Errors
+/// Returns an error if the file cannot be opened or read, or if a table row is malformed.
+pub fn read_partition_functions_path(
+    path: impl AsRef<Path>,
+) -> Result<Vec<CatalogEntry>, CatalogError> {
+    spcat::read_cdms_partition_functions_path(path.as_ref())
 }

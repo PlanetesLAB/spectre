@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use super::Energy;
+use super::PartitionError;
+use super::{Energy, PartitionFunction};
 
 /// One transition in a HITRAN line-by-line catalog, in HITRAN's native units.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +68,8 @@ pub enum HitranError {
     },
     #[error("{}: {source}", path.display())]
     File { path: PathBuf, source: Box<Self> },
+    #[error(transparent)]
+    Partition(#[from] PartitionError),
 }
 
 /// Iterate over transitions in file order without loading the full line list.
@@ -99,6 +102,60 @@ pub fn read_path(path: impl AsRef<Path>) -> Result<Vec<Transition>, HitranError>
     File::open(path)
         .map_err(HitranError::Io)
         .and_then(|file| read(BufReader::new(file)))
+        .map_err(|source| HitranError::File {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
+}
+
+/// Read a HITRAN/TIPS two-column partition-function table (`T` in $\mathrm{K}$ and linear $Q(T)$).
+///
+/// # Errors
+/// Returns an error on an I/O failure, a malformed row, or an invalid temperature/value table.
+pub fn read_partition_function(reader: impl BufRead) -> Result<PartitionFunction, HitranError> {
+    let mut samples = Vec::new();
+    for (index, result) in reader.lines().enumerate() {
+        let line = index + 1;
+        let record = result.map_err(|source| HitranError::Read { line, source })?;
+        let trimmed = record.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let (Some(temp_str), Some(q_str), None) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(HitranError::Field {
+                line,
+                field: "record",
+                value: trimmed.to_owned(),
+            });
+        };
+        let temperature_k: f64 = temp_str.parse().map_err(|_| HitranError::Field {
+            line,
+            field: "T",
+            value: temp_str.to_owned(),
+        })?;
+        let q: f64 = q_str.parse().map_err(|_| HitranError::Field {
+            line,
+            field: "Q",
+            value: q_str.to_owned(),
+        })?;
+        samples.push((temperature_k, q));
+    }
+    Ok(PartitionFunction::new(samples)?)
+}
+
+/// Read a HITRAN/TIPS partition-function table (`q<id>.txt`) from a local file.
+///
+/// # Errors
+/// Returns an error if the file cannot be opened or read, or if the table is malformed.
+pub fn read_partition_function_path(
+    path: impl AsRef<Path>,
+) -> Result<PartitionFunction, HitranError> {
+    let path = path.as_ref();
+    File::open(path)
+        .map_err(HitranError::Io)
+        .and_then(|file| read_partition_function(BufReader::new(file)))
         .map_err(|source| HitranError::File {
             path: path.to_owned(),
             source: Box::new(source),
@@ -165,7 +222,7 @@ fn parse_record(record: &str, line: usize) -> Result<Transition, HitranError> {
 #[cfg(test)]
 mod tests {
     use super::HitranError;
-    use super::{read, transitions};
+    use super::{read, read_partition_function, transitions};
 
     // First water line in Astroquery's HITRAN test data.
     const WATER: &str = concat!(
@@ -231,6 +288,31 @@ mod tests {
             Err(HitranError::Field {
                 line: 1,
                 field: "wavenumber",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn reads_tips_partition_function_table() {
+        // Excerpt from published HITRAN q1.txt (H2^16O).
+        let tips = concat!(
+            "   1                       1.00000\n",
+            "   5                       1.00968\n",
+            "  10                       1.32837\n",
+        );
+        let q = read_partition_function(tips.as_bytes()).unwrap();
+        assert_eq!(q.temperature_range(), (1.0, 10.0));
+        assert_eq!(q.eval(5.0).unwrap(), 1.00968);
+        assert!(q.eval(7.5).unwrap() > 1.00968 && q.eval(7.5).unwrap() < 1.32837);
+        assert!(q.eval(11.0).is_err());
+
+        let bad = "1 1.0\nbad 2.0\n";
+        assert!(matches!(
+            read_partition_function(bad.as_bytes()),
+            Err(HitranError::Field {
+                line: 2,
+                field: "T",
                 ..
             })
         ));

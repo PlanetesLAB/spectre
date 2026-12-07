@@ -102,6 +102,20 @@ impl LAMDAData {
         &self.level_metadata
     }
 
+    /// Evaluates the direct level-sum partition function at `temperature_k` (in $\mathrm{K}$):
+    ///
+    /// $$Q(T) = \sum_i g_i \exp\!\left(-\frac{E_i}{k_{\mathrm{B}} T}\right)$$
+    ///
+    /// summed over all tabulated levels in [`Self::levels`].
+    #[must_use]
+    #[expect(clippy::doc_markdown, reason = "LaTeX math in doc comment")]
+    pub fn partition_function(&self, temperature_k: f64) -> f64 {
+        self.levels
+            .iter()
+            .map(|level| level.weight * (-level.energy.as_kelvin() / temperature_k).exp())
+            .sum()
+    }
+
     /// Parse a LAMDA database from a [`BufRead`] reader.
     ///
     /// # Errors
@@ -489,5 +503,14 @@ X
 
         let error = read_lines("1 2 1 4.251e-05 missing\n").unwrap_err();
         assert!(matches!(error, LAMDAError::ParseFloat(_)));
+    }
+
+    #[test]
+    fn evaluates_direct_level_sum_partition_function() {
+        let data = read_lines("1 2 1 4.251e-05 60.0\n").unwrap();
+        let t = 50.0;
+        let expected = data.levels()[0].weight * (-data.levels()[0].energy.as_kelvin() / t).exp()
+            + data.levels()[1].weight * (-data.levels()[1].energy.as_kelvin() / t).exp();
+        assert!((data.partition_function(t) - expected).abs() < 1e-12);
     }
 }

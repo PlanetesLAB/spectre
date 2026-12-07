@@ -5,7 +5,11 @@ pub mod hitran;
 pub mod jpl;
 pub mod lamda;
 pub mod lida;
+mod partition;
 mod spcat;
+
+pub use partition::PartitionError;
+pub use partition::PartitionFunction;
 
 /// Level energy relative to the source's energy zero, stored as $E/(hc)$.
 #[derive(Clone, Copy, Debug, PartialEq)]

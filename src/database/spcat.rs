@@ -8,7 +8,29 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
-use super::Energy;
+use super::PartitionError;
+use super::{Energy, PartitionFunction};
+
+/// Standard temperatures (in $\mathrm{K}$) tabulated in JPL `catdir.cat`.
+const JPL_TEMPERATURES_K: [f64; 7] = [300.0, 225.0, 150.0, 75.0, 37.5, 18.75, 9.375];
+
+/// Standard temperatures (in $\mathrm{K}$) tabulated in CDMS `partition_function.html`.
+const CDMS_TEMPERATURES_K: [f64; 11] = [
+    1000.0, 500.0, 300.0, 225.0, 150.0, 75.0, 37.5, 18.75, 9.375, 5.0, 2.725,
+];
+
+/// Metadata and tabulated partition function for one species entry in a JPL or CDMS directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogEntry {
+    /// Positive catalog species tag.
+    pub tag: u32,
+    /// Species name or formula as tabulated in the catalog directory.
+    pub name: String,
+    /// Published transition count for this entry.
+    pub line_count: usize,
+    /// Tabulated partition function $Q(T)$.
+    pub partition_function: PartitionFunction,
+}
 
 /// Unit of the line position and its uncertainty in a catalog file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +97,8 @@ pub enum CatalogError {
     },
     #[error("{}: {source}", path.display())]
     File { path: PathBuf, source: Box<Self> },
+    #[error(transparent)]
+    Partition(#[from] PartitionError),
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +147,113 @@ pub(super) fn read_path(path: &Path, format: Format) -> Result<Vec<CatalogLine>,
     File::open(path)
         .map_err(CatalogError::Io)
         .and_then(|file| read(BufReader::new(file), format))
+        .map_err(|source| CatalogError::File {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
+}
+
+pub(super) fn read_jpl_directory(reader: impl BufRead) -> Result<Vec<CatalogEntry>, CatalogError> {
+    let mut entries = Vec::new();
+    for (index, result) in reader.lines().enumerate() {
+        let line = index + 1;
+        let record = result.map_err(|source| CatalogError::Read { line, source })?;
+        if record.trim().is_empty() {
+            continue;
+        }
+        let tag: u32 = parse_field(&record, 0..6, line, "TAG")?;
+        let name = record
+            .get(7..20)
+            .ok_or_else(|| invalid_field(line, "NAME", &record))?
+            .trim()
+            .to_owned();
+        let line_count: usize = parse_field(&record, 20..26, line, "NLINE")?;
+        let mut samples = Vec::with_capacity(JPL_TEMPERATURES_K.len());
+        for (col, &temp_k) in JPL_TEMPERATURES_K.iter().enumerate() {
+            let start = 26 + 7 * col;
+            let qlog = parse_float(&record, start..start + 7, line, "QLOG")?;
+            samples.push((temp_k, 10.0_f64.powf(qlog)));
+        }
+        entries.push(CatalogEntry {
+            tag,
+            name,
+            line_count,
+            partition_function: PartitionFunction::new(samples)?,
+        });
+    }
+    Ok(entries)
+}
+
+pub(super) fn read_jpl_directory_path(path: &Path) -> Result<Vec<CatalogEntry>, CatalogError> {
+    File::open(path)
+        .map_err(CatalogError::Io)
+        .and_then(|file| read_jpl_directory(BufReader::new(file)))
+        .map_err(|source| CatalogError::File {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
+}
+
+pub(super) fn read_cdms_partition_functions(
+    reader: impl BufRead,
+) -> Result<Vec<CatalogEntry>, CatalogError> {
+    let mut entries = Vec::new();
+    for (index, result) in reader.lines().enumerate() {
+        let line = index + 1;
+        let record = result.map_err(|source| CatalogError::Read { line, source })?;
+        let trimmed = record.trim();
+        if trimmed.is_empty() || trimmed.starts_with('<') {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        if !(1..=6).contains(&first.len()) || !first.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        if tokens.len() < CDMS_TEMPERATURES_K.len() + 3 {
+            return Err(invalid_field(line, "QLOG", trimmed));
+        }
+
+        let tag: u32 = first
+            .parse()
+            .map_err(|_| invalid_field(line, "TAG", first))?;
+        let q_start = tokens.len() - CDMS_TEMPERATURES_K.len();
+        let line_count: usize = tokens[q_start - 1]
+            .parse()
+            .map_err(|_| invalid_field(line, "NLINE", tokens[q_start - 1]))?;
+        let name = tokens[1..q_start - 1].join(" ");
+
+        let mut samples = Vec::with_capacity(CDMS_TEMPERATURES_K.len());
+        for (&temp_k, &token) in CDMS_TEMPERATURES_K.iter().zip(&tokens[q_start..]) {
+            if token == "---" {
+                continue;
+            }
+            let qlog: f64 = token
+                .parse()
+                .map_err(|_| invalid_field(line, "QLOG", token))?;
+            if !qlog.is_finite() {
+                return Err(invalid_field(line, "QLOG", token));
+            }
+            samples.push((temp_k, 10.0_f64.powf(qlog)));
+        }
+        entries.push(CatalogEntry {
+            tag,
+            name,
+            line_count,
+            partition_function: PartitionFunction::new(samples)?,
+        });
+    }
+    Ok(entries)
+}
+
+pub(super) fn read_cdms_partition_functions_path(
+    path: &Path,
+) -> Result<Vec<CatalogEntry>, CatalogError> {
+    File::open(path)
+        .map_err(CatalogError::Io)
+        .and_then(|file| read_cdms_partition_functions(BufReader::new(file)))
         .map_err(|source| CatalogError::File {
             path: path.to_owned(),
             source: Box::new(source),
@@ -380,5 +511,44 @@ mod tests {
             ]
         ));
         assert!(cdms::read(catalog.as_slice(), FrequencyUnit::Megahertz).is_err());
+    }
+
+    #[test]
+    fn reads_jpl_directory_and_cdms_partition_functions() {
+        let jpl_dir = concat!(
+            " 28001 CO               91 2.0369 1.9123 1.7370 1.4386 1.1429 0.8526 0.5733 4*\n",
+            " 29001 C-13-O           60 2.0564 1.9318 1.7565 1.4579 1.1620 0.8712 0.5909 3*\n",
+        );
+        let jpl_entries = jpl::read_directory(jpl_dir.as_bytes()).unwrap();
+        assert_eq!(jpl_entries.len(), 2);
+        assert_eq!(jpl_entries[0].tag, 28_001);
+        assert_eq!(jpl_entries[0].name, "CO");
+        assert_eq!(jpl_entries[0].line_count, 91);
+        assert_eq!(
+            jpl_entries[0].partition_function.temperature_range(),
+            (9.375, 300.0)
+        );
+        let q300 = jpl_entries[0].partition_function.eval(300.0).unwrap();
+        assert!((q300 - 10.0_f64.powf(2.0369)).abs() < 1e-12);
+        assert!(jpl_entries[0].partition_function.eval(500.0).is_err());
+
+        let cdms_html = concat!(
+            "<html><body><pre>\n",
+            "tag    molecule                  #lines   lg(Q(1000)) ...\n",
+            "028503 CO, v=0                     91     ---      2.2587   2.0369   1.9123   1.7370   1.4386   1.1429   0.8526   0.5733   0.3358   0.1476\n",
+            "</pre></body></html>\n",
+        );
+        let cdms_entries = cdms::read_partition_functions(cdms_html.as_bytes()).unwrap();
+        assert_eq!(cdms_entries.len(), 1);
+        assert_eq!(cdms_entries[0].tag, 28_503);
+        assert_eq!(cdms_entries[0].name, "CO, v=0");
+        assert_eq!(cdms_entries[0].line_count, 91);
+        assert_eq!(
+            cdms_entries[0].partition_function.temperature_range(),
+            (2.725, 500.0)
+        );
+        assert_eq!(cdms_entries[0].partition_function.samples().len(), 10);
+        let q2725 = cdms_entries[0].partition_function.eval(2.725).unwrap();
+        assert!((q2725 - 10.0_f64.powf(0.1476)).abs() < 1e-12);
     }
 }
