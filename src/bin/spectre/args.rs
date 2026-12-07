@@ -218,15 +218,41 @@ pub struct LidaArgs {
 
     /// Published LIDA filename (e.g. `11_15.0K.txt`), local path, or direct HTTPS URL.
     /// Existing local files take precedence; use `./FILENAME` to require a local file.
-    pub source: OsString,
+    /// Omit when using `--catalog` or `--analogue` for catalog discovery.
+    pub source: Option<OsString>,
 
-    /// Minimum wavenumber in cm^-1.
+    /// Minimum wavenumber in cm^-1 (for spectrum queries).
     #[arg(long)]
     pub min: Option<f64>,
 
-    /// Maximum wavenumber in cm^-1.
+    /// Maximum wavenumber in cm^-1 (for spectrum queries).
     #[arg(long)]
     pub max: Option<f64>,
+
+    /// List available LIDA ice analogues for the selected quantity.
+    #[arg(long)]
+    pub catalog: bool,
+
+    /// Discover LIDA exports matching this ice analogue (e.g. `H2O`, `CO`, `HCOOH`)
+    /// with temperatures, downloadable filenames, and paper citations.
+    #[arg(long)]
+    pub analogue: Option<String>,
+
+    /// Filter discovered exports to this temperature in K (within 0.5 K).
+    #[arg(long)]
+    pub temp: Option<f64>,
+
+    /// Minimum temperature in K (for `--analogue` discovery).
+    #[arg(long = "min-temp")]
+    pub min_temp: Option<f64>,
+
+    /// Maximum temperature in K (for `--analogue` discovery).
+    #[arg(long = "max-temp")]
+    pub max_temp: Option<f64>,
+
+    /// Save the downloaded LIDA text export to this path.
+    #[arg(long)]
+    pub save: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -269,6 +295,7 @@ pub fn nonnegative_range(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::path::Path;
 
     use clap::Parser;
@@ -302,9 +329,34 @@ mod tests {
             panic!("expected LIDA subcommand");
         };
         assert_eq!(args.quantity, LidaQuantity::Absorbance);
-        assert_eq!(args.source, "11_15.0K.txt");
+        assert_eq!(args.source.as_deref(), Some(OsStr::new("11_15.0K.txt")));
         assert_eq!(args.min, Some(1000.0));
         assert_eq!(args.max, Some(2000.0));
+        assert!(!args.catalog);
+        assert_eq!(args.analogue, None);
+    }
+
+    #[test]
+    fn parses_lida_discovery_query() {
+        let cli = Cli::try_parse_from([
+            "spectre",
+            "query",
+            "lida",
+            "n",
+            "--analogue",
+            "H2O",
+            "--temp",
+            "30",
+        ])
+        .unwrap();
+        let Command::Query(query) = cli.command;
+        let SourceCommand::Lida(args) = query.source else {
+            panic!("expected LIDA subcommand");
+        };
+        assert_eq!(args.quantity, LidaQuantity::N);
+        assert_eq!(args.source, None);
+        assert_eq!(args.analogue.as_deref(), Some("H2O"));
+        assert_eq!(args.temp, Some(30.0));
     }
 
     #[test]
