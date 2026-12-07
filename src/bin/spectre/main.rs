@@ -1,0 +1,50 @@
+//! Command-line queries for spectroscopic data.
+
+mod args;
+mod format;
+mod http;
+mod lida;
+
+use std::error::Error;
+use std::io;
+use std::io::BufWriter;
+use std::io::Write;
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use crate::args::{Cli, QueryArgs};
+use crate::args::{Command, SourceCommand};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+            {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("spectre: {error}");
+            let mut cause = error.source();
+            while let Some(error) = cause {
+                eprintln!("  {error}");
+                cause = error.source();
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let cli = Cli::parse();
+    let mut output = BufWriter::new(io::stdout().lock());
+    match cli.command {
+        Command::Query(QueryArgs { format, source }) => match source {
+            SourceCommand::Lida(args) => lida::run(&args, format, &mut output)?,
+        },
+    }
+    output.flush()?;
+    Ok(())
+}

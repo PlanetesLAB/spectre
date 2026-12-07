@@ -5,18 +5,19 @@ edition = "2024"
 documentation = "https://docs.planeteslab.org/spectre/"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"], optional = true }
 codata = "0.2.2"
-planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.12.0" }
+planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.13.0" }
 reqwest = { version = "0.13.5", optional = true }
 thiserror = "2.0.21"
-tokio = { version = "1", features = ["rt"], optional = true }
+tokio = { version = "1.54.1", features = ["rt"], optional = true }
 url = { version = "2.5.9", optional = true }
 
 [features]
 # The spectre binary and its network query dependencies.
-cli = ["dep:reqwest", "dep:tokio", "dep:url"]
+cli = ["dep:clap", "dep:reqwest", "dep:tokio", "dep:url"]
 
 [[bin]]
 name = "spectre"
-path = "src/bin/spectre.rs"
+path = "src/bin/spectre/main.rs"
 required-features = ["cli"]
