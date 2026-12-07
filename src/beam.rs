@@ -1,8 +1,10 @@
-//! Elliptical Gaussian beam geometry, convolution, deconvolution, common beam, and kernels.
+//! Elliptical Gaussian beam geometry, convolution, deconvolution, common beam, kernels,
+//! and photometric conversions.
 
 use std::f64::consts::PI;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+use codata::{BOLTZMANN_CONSTANT, PLANCK_CONSTANT, SPEED_OF_LIGHT_IN_VACUUM};
 use planetes_ext::types::RMatrix;
 use thiserror::Error;
 
@@ -15,6 +17,9 @@ const MAS_TO_RAD: f64 = ARCSEC_TO_RAD * 1e-3;
 const DEG2_TO_SR: f64 = DEG_TO_RAD * DEG_TO_RAD;
 const ARCSEC2_TO_SR: f64 = ARCSEC_TO_RAD * ARCSEC_TO_RAD;
 const MAS2_TO_SR: f64 = MAS_TO_RAD * MAS_TO_RAD;
+const JY_TO_SI: f64 = 1e-26;
+const JY_TO_CGS: f64 = 1e-23;
+const MJY_TO_JY: f64 = 1e6;
 
 /// Errors returned when constructing or operating on a [`Beam`].
 #[derive(Debug, Error, PartialEq)]
@@ -44,6 +49,15 @@ pub enum BeamError {
 
     #[error("invalid beam kernel specification: {0}")]
     InvalidKernelSpec(&'static str),
+
+    #[error("beam has zero solid angle")]
+    ZeroBeamArea,
+
+    #[error("frequency must be positive and finite ({freq_hz} Hz)")]
+    InvalidFrequency { freq_hz: f64 },
+
+    #[error("invalid photometric input: {0}")]
+    InvalidPhotometry(&'static str),
 }
 
 /// Plane angle stored canonically in radians.
@@ -258,6 +272,281 @@ impl SolidAngle {
     pub const fn is_finite(self) -> bool {
         self.0.is_finite()
     }
+}
+
+/// Convention used to convert between specific intensity and brightness temperature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrightnessConvention {
+    /// Linear Rayleigh-Jeans approximation:
+    /// $T_{\mathrm{b}} = \frac{c^2}{2 k_{\mathrm{B}} \nu^2} I_\nu$.
+    RayleighJeans,
+    /// Full Planck inversion extended antisymmetrically around zero so noisy maps
+    /// with negative intensities remain well-defined:
+    /// $T_{\mathrm{b}} = \operatorname{sgn}(I_\nu) \frac{h \nu}{k_{\mathrm{B}} \ln\!\left(1 + \frac{2 h \nu^3}{c^2 |I_\nu|}\right)}$,
+    /// with $0 \mapsto 0$.
+    Planck,
+}
+
+/// Specific intensity (surface brightness) stored canonically in $\mathrm{Jy\ sr}^{-1}$.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+pub struct SurfaceBrightness(f64);
+
+impl SurfaceBrightness {
+    /// Constructs a surface brightness from $\mathrm{Jy\ sr}^{-1}$.
+    #[must_use]
+    pub const fn from_jy_per_sr(value: f64) -> Self {
+        Self(value)
+    }
+
+    /// Constructs a surface brightness from $\mathrm{MJy\ sr}^{-1}$.
+    #[must_use]
+    pub const fn from_mjy_per_sr(value: f64) -> Self {
+        Self(value * MJY_TO_JY)
+    }
+
+    /// Constructs a surface brightness from $\mathrm{Jy\ arcsec}^{-2}$.
+    #[must_use]
+    pub const fn from_jy_per_arcsec2(value: f64) -> Self {
+        Self(value / ARCSEC2_TO_SR)
+    }
+
+    /// Constructs a surface brightness from CGS specific intensity
+    /// ($\mathrm{erg\ s}^{-1}\ \mathrm{cm}^{-2}\ \mathrm{Hz}^{-1}\ \mathrm{sr}^{-1}$).
+    #[must_use]
+    pub const fn from_cgs(value: f64) -> Self {
+        Self(value / JY_TO_CGS)
+    }
+
+    /// Constructs a surface brightness from a flux density per beam ($\mathrm{Jy\ beam}^{-1}$):
+    /// $I_\nu = S_\nu / \Omega_{\mathrm{beam}}$.
+    ///
+    /// # Errors
+    /// Returns [`BeamError::ZeroBeamArea`] if `beam` is pointlike.
+    pub fn from_jy_per_beam(flux_jy_per_beam: f64, beam: Beam) -> Result<Self, BeamError> {
+        let omega = beam.area().as_sr();
+        if omega <= 0.0 {
+            return Err(BeamError::ZeroBeamArea);
+        }
+        Ok(Self(flux_jy_per_beam / omega))
+    }
+
+    /// Constructs a surface brightness from a flux density per pixel ($\mathrm{Jy\ pixel}^{-1}$):
+    /// $I_\nu = S_{\nu,\mathrm{pix}} / \Omega_{\mathrm{pix}}$.
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidArea`] if `pixel_area` is non-positive or non-finite.
+    pub fn from_jy_per_pixel(
+        flux_jy_per_pixel: f64,
+        pixel_area: SolidAngle,
+    ) -> Result<Self, BeamError> {
+        let omega = pixel_area.as_sr();
+        if !omega.is_finite() || omega <= 0.0 {
+            return Err(BeamError::InvalidArea { area_sr: omega });
+        }
+        Ok(Self(flux_jy_per_pixel / omega))
+    }
+
+    /// Constructs a surface brightness from a brightness temperature $T_{\mathrm{b}}$ in $\mathrm{K}$
+    /// at frequency `freq_hz` ($\mathrm{Hz}$) under the specified [`BrightnessConvention`].
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidFrequency`] if `freq_hz` is non-positive or non-finite.
+    pub fn from_brightness_temperature(
+        temp_k: f64,
+        freq_hz: f64,
+        convention: BrightnessConvention,
+    ) -> Result<Self, BeamError> {
+        validate_frequency_hz(freq_hz)?;
+        let c2 = SPEED_OF_LIGHT_IN_VACUUM * SPEED_OF_LIGHT_IN_VACUUM;
+        let intensity_si = match convention {
+            BrightnessConvention::RayleighJeans => {
+                2.0 * BOLTZMANN_CONSTANT * temp_k * freq_hz * freq_hz / c2
+            }
+            BrightnessConvention::Planck => {
+                if temp_k == 0.0 {
+                    0.0
+                } else {
+                    let h_nu = PLANCK_CONSTANT * freq_hz;
+                    let x = h_nu / (BOLTZMANN_CONSTANT * temp_k.abs());
+                    let mag = (2.0 * h_nu * freq_hz * freq_hz / c2) / x.exp_m1();
+                    if temp_k >= 0.0 { mag } else { -mag }
+                }
+            }
+        };
+        Ok(Self(intensity_si / JY_TO_SI))
+    }
+
+    /// Constructs a surface brightness from a dimensionless flux contrast
+    /// $C = I_\nu \Omega / F_\star$, stellar flux density `star_flux_jy` ($\mathrm{Jy}$),
+    /// and resolution-element or pixel solid angle `solid_angle`.
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidPhotometry`] if `star_flux_jy` is non-positive or non-finite,
+    /// or [`BeamError::InvalidArea`] if `solid_angle` is non-positive or non-finite.
+    pub fn from_contrast(
+        contrast: f64,
+        star_flux_jy: f64,
+        solid_angle: SolidAngle,
+    ) -> Result<Self, BeamError> {
+        validate_star_flux(star_flux_jy)?;
+        let omega = solid_angle.as_sr();
+        if !omega.is_finite() || omega <= 0.0 {
+            return Err(BeamError::InvalidArea { area_sr: omega });
+        }
+        Ok(Self(contrast * star_flux_jy / omega))
+    }
+
+    /// Constructs a surface brightness from a scattered-light surface brightness contrast
+    /// $I_\nu / F_\star$ in $\mathrm{arcsec}^{-2}$ and stellar flux density `star_flux_jy`
+    /// ($\mathrm{Jy}$).
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidPhotometry`] if `star_flux_jy` is non-positive or non-finite.
+    pub fn from_contrast_per_arcsec2(
+        contrast_per_arcsec2: f64,
+        star_flux_jy: f64,
+    ) -> Result<Self, BeamError> {
+        validate_star_flux(star_flux_jy)?;
+        Ok(Self::from_jy_per_arcsec2(
+            contrast_per_arcsec2 * star_flux_jy,
+        ))
+    }
+
+    /// Returns the surface brightness in $\mathrm{Jy\ sr}^{-1}$.
+    #[must_use]
+    pub const fn as_jy_per_sr(self) -> f64 {
+        self.0
+    }
+
+    /// Returns the surface brightness in $\mathrm{MJy\ sr}^{-1}$.
+    #[must_use]
+    pub const fn as_mjy_per_sr(self) -> f64 {
+        self.0 / MJY_TO_JY
+    }
+
+    /// Returns the surface brightness in $\mathrm{Jy\ arcsec}^{-2}$.
+    #[must_use]
+    pub const fn as_jy_per_arcsec2(self) -> f64 {
+        self.0 * ARCSEC2_TO_SR
+    }
+
+    /// Returns the surface brightness in CGS units
+    /// ($\mathrm{erg\ s}^{-1}\ \mathrm{cm}^{-2}\ \mathrm{Hz}^{-1}\ \mathrm{sr}^{-1}$).
+    #[must_use]
+    pub const fn as_cgs(self) -> f64 {
+        self.0 * JY_TO_CGS
+    }
+
+    /// Converts the surface brightness to flux density per beam ($\mathrm{Jy\ beam}^{-1}$):
+    /// $S_\nu = I_\nu \Omega_{\mathrm{beam}}$.
+    #[must_use]
+    pub const fn as_jy_per_beam(self, beam: Beam) -> f64 {
+        self.0 * beam.area().as_sr()
+    }
+
+    /// Converts the surface brightness to flux density per pixel ($\mathrm{Jy\ pixel}^{-1}$):
+    /// $S_{\nu,\mathrm{pix}} = I_\nu \Omega_{\mathrm{pix}}$.
+    #[must_use]
+    pub const fn as_jy_per_pixel(self, pixel_area: SolidAngle) -> f64 {
+        self.0 * pixel_area.as_sr()
+    }
+
+    /// Converts the surface brightness to brightness temperature $T_{\mathrm{b}}$ in $\mathrm{K}$
+    /// at frequency `freq_hz` ($\mathrm{Hz}$) under the specified [`BrightnessConvention`].
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidFrequency`] if `freq_hz` is non-positive or non-finite.
+    pub fn to_brightness_temperature(
+        self,
+        freq_hz: f64,
+        convention: BrightnessConvention,
+    ) -> Result<f64, BeamError> {
+        validate_frequency_hz(freq_hz)?;
+        let c2 = SPEED_OF_LIGHT_IN_VACUUM * SPEED_OF_LIGHT_IN_VACUUM;
+        let intensity_si = self.0 * JY_TO_SI;
+        let temp_k = match convention {
+            BrightnessConvention::RayleighJeans => {
+                intensity_si * c2 / (2.0 * BOLTZMANN_CONSTANT * freq_hz * freq_hz)
+            }
+            BrightnessConvention::Planck => {
+                if intensity_si == 0.0 {
+                    0.0
+                } else {
+                    let h_nu = PLANCK_CONSTANT * freq_hz;
+                    let ratio = (2.0 * h_nu * freq_hz * freq_hz) / (c2 * intensity_si.abs());
+                    let mag = (h_nu / BOLTZMANN_CONSTANT) / ratio.ln_1p();
+                    if intensity_si >= 0.0 { mag } else { -mag }
+                }
+            }
+        };
+        Ok(temp_k)
+    }
+
+    /// Returns the dimensionless flux contrast $C = I_\nu \Omega / F_\star$ over `solid_angle`
+    /// relative to stellar flux density `star_flux_jy` ($\mathrm{Jy}$).
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidPhotometry`] if `star_flux_jy` is non-positive or non-finite,
+    /// or [`BeamError::InvalidArea`] if `solid_angle` is non-positive or non-finite.
+    pub fn contrast(
+        self,
+        star_flux_jy: f64,
+        solid_angle: SolidAngle,
+    ) -> Result<f64, BeamError> {
+        validate_star_flux(star_flux_jy)?;
+        let omega = solid_angle.as_sr();
+        if !omega.is_finite() || omega <= 0.0 {
+            return Err(BeamError::InvalidArea { area_sr: omega });
+        }
+        Ok(self.0 * omega / star_flux_jy)
+    }
+
+    /// Returns the scattered-light surface brightness contrast $I_\nu / F_\star$
+    /// in $\mathrm{arcsec}^{-2}$ relative to stellar flux density `star_flux_jy` ($\mathrm{Jy}$).
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidPhotometry`] if `star_flux_jy` is non-positive or non-finite.
+    pub fn contrast_per_arcsec2(self, star_flux_jy: f64) -> Result<f64, BeamError> {
+        validate_star_flux(star_flux_jy)?;
+        Ok(self.as_jy_per_arcsec2() / star_flux_jy)
+    }
+}
+
+/// Converts a positive flux contrast ratio $C = F / F_\star$ to magnitude difference
+/// $\Delta m = -2.5 \log_{10}(C)$.
+///
+/// # Errors
+/// Returns [`BeamError::InvalidPhotometry`] if `contrast` is non-positive or non-finite.
+pub fn contrast_to_delta_mag(contrast: f64) -> Result<f64, BeamError> {
+    if !contrast.is_finite() || contrast <= 0.0 {
+        return Err(BeamError::InvalidPhotometry(
+            "contrast must be positive and finite to convert to delta magnitude",
+        ));
+    }
+    Ok(-2.5 * contrast.log10())
+}
+
+/// Converts a magnitude difference $\Delta m$ to flux contrast ratio
+/// $C = 10^{-0.4 \Delta m}$.
+#[must_use]
+pub fn delta_mag_to_contrast(delta_mag: f64) -> f64 {
+    10.0_f64.powf(-0.4 * delta_mag)
+}
+
+fn validate_frequency_hz(freq_hz: f64) -> Result<(), BeamError> {
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return Err(BeamError::InvalidFrequency { freq_hz });
+    }
+    Ok(())
+}
+
+fn validate_star_flux(star_flux_jy: f64) -> Result<(), BeamError> {
+    if !star_flux_jy.is_finite() || star_flux_jy <= 0.0 {
+        return Err(BeamError::InvalidPhotometry(
+            "stellar flux density must be positive and finite",
+        ));
+    }
+    Ok(())
 }
 
 /// Two-dimensional elliptical Gaussian beam parameterized by its $\mathrm{FWHM}$
@@ -577,6 +866,105 @@ impl Beam {
         target.deconvolve(self)?.as_kernel(pixel_scale, shape)
     }
 
+    /// Returns the Rayleigh-Jeans conversion factor in $\mathrm{K} / (\mathrm{Jy\ beam}^{-1})$
+    /// at frequency `freq_hz` ($\mathrm{Hz}$):
+    /// $\frac{T_{\mathrm{b,RJ}}}{S_\nu} = \frac{10^{-26} c^2}{2 k_{\mathrm{B}} \nu^2 \Omega_{\mathrm{beam}}}$.
+    ///
+    /// # Errors
+    /// Returns [`BeamError::ZeroBeamArea`] if `self` is pointlike, or
+    /// [`BeamError::InvalidFrequency`] if `freq_hz` is non-positive or non-finite.
+    pub fn jtok(self, freq_hz: f64) -> Result<f64, BeamError> {
+        self.jy_per_beam_to_brightness_temperature(1.0, freq_hz, BrightnessConvention::RayleighJeans)
+    }
+
+    /// Converts a flux density per beam ($\mathrm{Jy\ beam}^{-1}$) into [`SurfaceBrightness`].
+    ///
+    /// # Errors
+    /// Returns [`BeamError::ZeroBeamArea`] if `self` is pointlike.
+    pub fn jy_per_beam_to_surface_brightness(
+        self,
+        flux_jy_per_beam: f64,
+    ) -> Result<SurfaceBrightness, BeamError> {
+        SurfaceBrightness::from_jy_per_beam(flux_jy_per_beam, self)
+    }
+
+    /// Converts a [`SurfaceBrightness`] into flux density per beam ($\mathrm{Jy\ beam}^{-1}$).
+    #[must_use]
+    pub const fn surface_brightness_to_jy_per_beam(self, intensity: SurfaceBrightness) -> f64 {
+        intensity.as_jy_per_beam(self)
+    }
+
+    /// Converts flux density per beam ($\mathrm{Jy\ beam}^{-1}$) to flux density per pixel
+    /// ($\mathrm{Jy\ pixel}^{-1}$):
+    /// $S_{\nu,\mathrm{pix}} = S_\nu \frac{\Omega_{\mathrm{pix}}}{\Omega_{\mathrm{beam}}}$.
+    ///
+    /// # Errors
+    /// Returns [`BeamError::ZeroBeamArea`] if `self` is pointlike, or
+    /// [`BeamError::InvalidArea`] if `pixel_area` is non-positive or non-finite.
+    pub fn jy_per_beam_to_jy_per_pixel(
+        self,
+        flux_jy_per_beam: f64,
+        pixel_area: SolidAngle,
+    ) -> Result<f64, BeamError> {
+        let omega_pix = pixel_area.as_sr();
+        if !omega_pix.is_finite() || omega_pix <= 0.0 {
+            return Err(BeamError::InvalidArea { area_sr: omega_pix });
+        }
+        Ok(self
+            .jy_per_beam_to_surface_brightness(flux_jy_per_beam)?
+            .as_jy_per_pixel(pixel_area))
+    }
+
+    /// Converts flux density per pixel ($\mathrm{Jy\ pixel}^{-1}$) to flux density per beam
+    /// ($\mathrm{Jy\ beam}^{-1}$):
+    /// $S_\nu = S_{\nu,\mathrm{pix}} \frac{\Omega_{\mathrm{beam}}}{\Omega_{\mathrm{pix}}}$.
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidArea`] if `pixel_area` is non-positive or non-finite.
+    pub fn jy_per_pixel_to_jy_per_beam(
+        self,
+        flux_jy_per_pixel: f64,
+        pixel_area: SolidAngle,
+    ) -> Result<f64, BeamError> {
+        Ok(SurfaceBrightness::from_jy_per_pixel(flux_jy_per_pixel, pixel_area)?
+            .as_jy_per_beam(self))
+    }
+
+    /// Converts flux density per beam ($\mathrm{Jy\ beam}^{-1}$) to brightness temperature
+    /// $T_{\mathrm{b}}$ in $\mathrm{K}$ at frequency `freq_hz` ($\mathrm{Hz}$) under the
+    /// specified [`BrightnessConvention`].
+    ///
+    /// # Errors
+    /// Returns [`BeamError::ZeroBeamArea`] if `self` is pointlike, or
+    /// [`BeamError::InvalidFrequency`] if `freq_hz` is non-positive or non-finite.
+    pub fn jy_per_beam_to_brightness_temperature(
+        self,
+        flux_jy_per_beam: f64,
+        freq_hz: f64,
+        convention: BrightnessConvention,
+    ) -> Result<f64, BeamError> {
+        SurfaceBrightness::from_jy_per_beam(flux_jy_per_beam, self)?
+            .to_brightness_temperature(freq_hz, convention)
+    }
+
+    /// Converts brightness temperature $T_{\mathrm{b}}$ in $\mathrm{K}$ to flux density per beam
+    /// ($\mathrm{Jy\ beam}^{-1}$) at frequency `freq_hz` ($\mathrm{Hz}$) under the specified
+    /// [`BrightnessConvention`].
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidFrequency`] if `freq_hz` is non-positive or non-finite.
+    pub fn brightness_temperature_to_jy_per_beam(
+        self,
+        temp_k: f64,
+        freq_hz: f64,
+        convention: BrightnessConvention,
+    ) -> Result<f64, BeamError> {
+        Ok(
+            SurfaceBrightness::from_brightness_temperature(temp_k, freq_hz, convention)?
+                .as_jy_per_beam(self),
+        )
+    }
+
     fn covariance_deg2(self) -> (f64, f64, f64) {
         let maj = self.major.as_deg();
         let min = self.minor.as_deg();
@@ -867,9 +1255,9 @@ fn round_up_to_odd(extent: f64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::BeamError;
-    use super::common_beam;
-    use super::{Angle, Beam, SolidAngle};
+    use super::{Angle, Beam, SolidAngle, SurfaceBrightness};
+    use super::{BeamError, BrightnessConvention};
+    use super::{common_beam, contrast_to_delta_mag, delta_mag_to_contrast};
 
     #[test]
     fn validates_construction_and_area_roundtrip() {
@@ -1157,5 +1545,157 @@ mod tests {
         let smooth = beam.matching_kernel(target, pix, None).unwrap();
         assert!((smooth.sum() - 1.0).abs() < 1e-12);
         assert!(target.matching_kernel(beam, pix, None).is_err());
+    }
+
+    #[test]
+    fn matches_exact_si_rayleigh_jeans_benchmarks() {
+        // C-band Gaussian beam (sigma = 50 arcsec, Omega = 2*pi*sigma^2) at 5 GHz.
+        let sigma_rad = Angle::from_arcsec(50.0).as_rad();
+        let arecibo = Beam::from_area(SolidAngle::from_sr(
+            2.0 * std::f64::consts::PI * sigma_rad * sigma_rad,
+        ))
+        .unwrap();
+        let tb_arecibo = arecibo.jtok(5.0e9).unwrap();
+        assert!((tb_arecibo - 3.526_293_918_606_291_4).abs() < 1e-12);
+
+        // 15" x 15" circular FWHM beam at 5 GHz.
+        let vla = Beam::circular(Angle::from_arcsec(15.0)).unwrap();
+        let tb_vla = vla.jtok(5.0e9).unwrap();
+        assert!((tb_vla - 217.265_838_889_567_25).abs() < 1e-11);
+
+        // Surface brightness: 1e6 MJy/sr at 500 GHz.
+        let sb = SurfaceBrightness::from_mjy_per_sr(1.0e6);
+        let tb_sb = sb
+            .to_brightness_temperature(500.0e9, BrightnessConvention::RayleighJeans)
+            .unwrap();
+        assert!((tb_sb - 130.193_145_214_579_18).abs() < 1e-11);
+    }
+
+    #[test]
+    fn converts_planck_brightness_temperature_with_odd_zero_symmetry() {
+        // ALMA Band 7 (~345 GHz) cold disk: Planck differs markedly from Rayleigh-Jeans.
+        let beam = Beam::new(
+            Angle::from_arcsec(0.15),
+            Angle::from_arcsec(0.12),
+            Angle::from_deg(25.0),
+        )
+        .unwrap();
+        let freq_hz = 345.795_989_9e9;
+        let temp_k = 20.0;
+
+        let flux_planck = beam
+            .brightness_temperature_to_jy_per_beam(temp_k, freq_hz, BrightnessConvention::Planck)
+            .unwrap();
+        assert!((flux_planck - 0.022_607_647_960_385_69).abs() < 1e-14);
+        let flux_rj = beam
+            .brightness_temperature_to_jy_per_beam(
+                temp_k,
+                freq_hz,
+                BrightnessConvention::RayleighJeans,
+            )
+            .unwrap();
+        assert!(flux_planck < flux_rj);
+
+        // Exact Planck roundtrip for positive, zero, and negative noise-like intensities.
+        let tb_pos = beam
+            .jy_per_beam_to_brightness_temperature(
+                flux_planck,
+                freq_hz,
+                BrightnessConvention::Planck,
+            )
+            .unwrap();
+        assert!((tb_pos - temp_k).abs() < 1e-12);
+
+        let tb_neg = beam
+            .jy_per_beam_to_brightness_temperature(
+                -flux_planck,
+                freq_hz,
+                BrightnessConvention::Planck,
+            )
+            .unwrap();
+        assert!((tb_neg + temp_k).abs() < 1e-12);
+
+        let flux_neg = beam
+            .brightness_temperature_to_jy_per_beam(-temp_k, freq_hz, BrightnessConvention::Planck)
+            .unwrap();
+        assert!((flux_neg + flux_planck).abs() < 1e-15);
+
+        assert_eq!(
+            beam.jy_per_beam_to_brightness_temperature(0.0, freq_hz, BrightnessConvention::Planck)
+                .unwrap(),
+            0.0
+        );
+        assert_eq!(
+            beam.brightness_temperature_to_jy_per_beam(0.0, freq_hz, BrightnessConvention::Planck)
+                .unwrap(),
+            0.0
+        );
+
+        // Low-frequency Rayleigh-Jeans limit: at 1 GHz and 100 K, h*nu/(k*T) ~ 5e-4.
+        let tb_rj = beam
+            .jy_per_beam_to_brightness_temperature(0.01, 1.0e9, BrightnessConvention::RayleighJeans)
+            .unwrap();
+        let tb_pl = beam
+            .jy_per_beam_to_brightness_temperature(0.01, 1.0e9, BrightnessConvention::Planck)
+            .unwrap();
+        assert!((tb_pl - tb_rj).abs() / tb_rj < 5e-4);
+    }
+
+    #[test]
+    fn converts_surface_brightness_pixels_and_contrast() {
+        let beam = Beam::new(
+            Angle::from_arcsec(0.20),
+            Angle::from_arcsec(0.15),
+            Angle::from_deg(10.0),
+        )
+        .unwrap();
+        let pix = SolidAngle::from_arcsec2(0.02 * 0.02);
+
+        let flux_beam = 0.05;
+        let sb = beam.jy_per_beam_to_surface_brightness(flux_beam).unwrap();
+        assert!((beam.surface_brightness_to_jy_per_beam(sb) - flux_beam).abs() < 1e-15);
+        assert!(
+            (SurfaceBrightness::from_cgs(sb.as_cgs()).as_jy_per_sr() - sb.as_jy_per_sr()).abs()
+                / sb.as_jy_per_sr()
+                < 1e-14
+        );
+        assert!(
+            (SurfaceBrightness::from_jy_per_arcsec2(sb.as_jy_per_arcsec2()).as_jy_per_sr()
+                - sb.as_jy_per_sr())
+            .abs()
+                / sb.as_jy_per_sr()
+                < 1e-14
+        );
+
+        let flux_pix = beam.jy_per_beam_to_jy_per_pixel(flux_beam, pix).unwrap();
+        assert!((flux_pix - flux_beam / beam.pixels_per_beam(pix)).abs() < 1e-15);
+        assert!(
+            (beam.jy_per_pixel_to_jy_per_beam(flux_pix, pix).unwrap() - flux_beam).abs() < 1e-15
+        );
+
+        // Optical/IR contrast & delta mag conversions.
+        let star_flux_jy = 10.0;
+        let contrast = sb.contrast(star_flux_jy, beam.area()).unwrap();
+        assert!((contrast - flux_beam / star_flux_jy).abs() < 1e-15);
+        let sb_from_c = SurfaceBrightness::from_contrast(contrast, star_flux_jy, beam.area()).unwrap();
+        assert!((sb_from_c.as_jy_per_sr() - sb.as_jy_per_sr()).abs() / sb.as_jy_per_sr() < 1e-14);
+
+        let c_arcsec2 = sb.contrast_per_arcsec2(star_flux_jy).unwrap();
+        let sb_from_ca = SurfaceBrightness::from_contrast_per_arcsec2(c_arcsec2, star_flux_jy).unwrap();
+        assert!((sb_from_ca.as_jy_per_sr() - sb.as_jy_per_sr()).abs() / sb.as_jy_per_sr() < 1e-14);
+
+        let dmag = contrast_to_delta_mag(1e-4).unwrap();
+        assert!((dmag - 10.0).abs() < 1e-12);
+        assert!((delta_mag_to_contrast(dmag) - 1e-4).abs() < 1e-16);
+
+        // Error boundaries.
+        let point = Beam::circular(Angle::from_rad(0.0)).unwrap();
+        assert_eq!(point.jtok(230.0e9), Err(BeamError::ZeroBeamArea));
+        assert!(matches!(
+            beam.jtok(0.0),
+            Err(BeamError::InvalidFrequency { .. })
+        ));
+        assert!(contrast_to_delta_mag(0.0).is_err());
+        assert!(sb.contrast(-1.0, beam.area()).is_err());
     }
 }
