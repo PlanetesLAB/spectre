@@ -5,6 +5,8 @@ use codata::SPEED_OF_LIGHT_IN_VACUUM;
 use planetes_ext::types::RVector;
 use thiserror::Error;
 
+use crate::constants::SIGMA_TO_FWHM;
+
 /// Errors returned when constructing or operating on a [`Spectrum`] or [`SpectralAxis`].
 #[derive(Debug, Error, PartialEq)]
 pub enum SpectrumError {
@@ -38,6 +40,12 @@ pub enum SpectrumError {
 
     #[error("spectral slab [{low}, {high}] contains no channels")]
     EmptySlab { low: f64, high: f64 },
+
+    #[error("incompatible units: {0}")]
+    UnitMismatch(&'static str),
+
+    #[error("invalid line-spread function: {0}")]
+    InvalidLsf(&'static str),
 }
 
 /// Physical unit of a one-dimensional spectral axis.
@@ -670,6 +678,9 @@ pub enum FluxUnit {
     /// Specific flux density per unit frequency in
     /// $\mathrm{erg\ s}^{-1}\ \mathrm{cm}^{-2}\ \mathrm{Hz}^{-1}$.
     ErgPerSPerCm2PerHz,
+    /// Specific intensity in
+    /// $\mathrm{erg\ s}^{-1}\ \mathrm{cm}^{-2}\ \mathrm{Hz}^{-1}\ \mathrm{sr}^{-1}$.
+    ErgPerSPerCm2PerHzPerSr,
     /// Specific flux density per unit wavelength in
     /// $\mathrm{erg\ s}^{-1}\ \mathrm{cm}^{-2}\ \mathrm{\AA}^{-1}$.
     ErgPerSPerCm2PerAngstrom,
@@ -890,6 +901,517 @@ impl Spectrum {
             mask,
         })
     }
+
+    /// Resamples the spectrum onto `target` while conserving integrated flux over each bin.
+    ///
+    /// Both `self` and `target` must share the same [`SpectralUnit`]. Masked or non-finite
+    /// input channels are excluded from bin overlap averages. Output bins extending outside
+    /// the input bin-edge span are handled according to [`ExtrapolationMode`]. If `self` has
+    /// $1\sigma$ uncertainties, variances are propagated as
+    /// $\sigma_{j}^{2} = \sum_{i} p_{ij}^{2} \sigma_{i}^{2} / (\sum_{i} p_{ij})^{2}$.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::UnitMismatch`] if `target` has a different [`SpectralUnit`],
+    /// [`SpectrumError::SingleChannelEdges`] if bin edges cannot be determined, or
+    /// [`SpectrumError::EmptySpectrum`] if [`ExtrapolationMode::Truncate`] drops all bins.
+    pub fn resample_flux_conserving(
+        &self,
+        target: &SpectralAxis,
+        mode: ExtrapolationMode,
+    ) -> Result<Self, SpectrumError> {
+        if self.spectral_axis.unit() != target.unit() {
+            return Err(SpectrumError::UnitMismatch(
+                "resampling requires source and target axes to share the same spectral unit",
+            ));
+        }
+
+        let src = self.ascending();
+        let tgt_descending = !target.is_ascending();
+        let tgt = if tgt_descending {
+            target.reversed()
+        } else {
+            target.clone()
+        };
+
+        let in_edges = src.spectral_axis.bin_edges()?;
+        let out_edges = tgt.bin_edges()?;
+        let resampled = resample_ascending(&src, &tgt, &in_edges, &out_edges, mode)?;
+
+        if tgt_descending {
+            Ok(resampled.reversed())
+        } else {
+            Ok(resampled)
+        }
+    }
+
+    /// Convolves the spectrum with a Gaussian line-spread function and evaluates the result
+    /// at every coordinate of `target`.
+    ///
+    /// Both `self` and `target` must share the same [`SpectralUnit`]. Samples within
+    /// $\pm 5\sigma$ are weighted by Gaussian amplitude times input channel width so
+    /// integrated flux is conserved on both uniform and non-uniform grids. Uncertainties
+    /// propagate via $\sigma_{\mathrm{out}} = \sqrt{\sum_{j} w_{j}^{2} \sigma_{j}^{2}}$.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::UnitMismatch`] if `target` has a different [`SpectralUnit`],
+    /// or [`SpectrumError::InvalidLsf`] if the LSF width is non-positive, non-finite, or
+    /// uses resolving power $R$ on a velocity axis.
+    pub fn convolve_gaussian_onto(
+        &self,
+        target: &SpectralAxis,
+        lsf: GaussianLsf<'_>,
+    ) -> Result<Self, SpectrumError> {
+        if self.spectral_axis.unit() != target.unit() {
+            return Err(SpectrumError::UnitMismatch(
+                "LSF convolution requires source and target axes to share the same spectral unit",
+            ));
+        }
+        if target.unit().is_velocity()
+            && matches!(lsf, GaussianLsf::ConstantR(_) | GaussianLsf::VariableR(_))
+        {
+            return Err(SpectrumError::InvalidLsf(
+                "resolving power R is undefined on a velocity axis",
+            ));
+        }
+
+        let src = self.ascending();
+        let tgt_descending = !target.is_ascending();
+        let tgt = if tgt_descending {
+            target.reversed()
+        } else {
+            target.clone()
+        };
+
+        let convolved = convolve_gaussian_ascending(&src, &tgt, lsf)?;
+        if tgt_descending {
+            Ok(convolved.reversed())
+        } else {
+            Ok(convolved)
+        }
+    }
+
+    /// Smooths the spectrum on its own spectral grid using a [`GaussianLsf`].
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::InvalidLsf`] if the LSF specification is invalid.
+    pub fn smooth_gaussian(&self, lsf: GaussianLsf<'_>) -> Result<Self, SpectrumError> {
+        self.convolve_gaussian_onto(&self.spectral_axis, lsf)
+    }
+
+    fn reversed(&self) -> Self {
+        let n = self.len();
+        let flux = RVector::from_shape_fn(n, |i| self.flux[n - 1 - i]);
+        let uncertainty = self
+            .uncertainty
+            .as_ref()
+            .map(|u| RVector::from_shape_fn(n, |i| u[n - 1 - i]));
+        let mask = self
+            .mask
+            .as_ref()
+            .map(|m| m.iter().rev().copied().collect());
+        Self {
+            spectral_axis: self.spectral_axis.reversed(),
+            flux,
+            flux_unit: self.flux_unit,
+            uncertainty,
+            mask,
+        }
+    }
+}
+
+/// Handling of output bins that extend beyond the input spectral coverage during resampling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtrapolationMode {
+    /// Set out-of-range bins to `NaN` and mark them masked.
+    NanFill,
+    /// Set out-of-range bins to `0.0`.
+    ZeroFill,
+    /// Drop out-of-range bins from the returned spectrum.
+    Truncate,
+}
+
+/// Gaussian line-spread function width specification in the spectrum's current [`SpectralUnit`].
+#[derive(Clone, Copy)]
+pub enum GaussianLsf<'a> {
+    /// Constant Gaussian standard deviation $\sigma$ in the spectrum's current unit.
+    ConstantSigma(f64),
+    /// Constant Gaussian $\mathrm{FWHM}$ in the spectrum's current unit.
+    ConstantFwhm(f64),
+    /// Constant spectral resolving power $R = |x| / \mathrm{FWHM}$ on a positive
+    /// frequency, wavelength, or wavenumber axis.
+    ConstantR(f64),
+    /// Coordinate-dependent spectral resolving power $R(x) = |x| / \mathrm{FWHM}(x)$
+    /// evaluated in the spectrum's current unit.
+    VariableR(&'a dyn Fn(f64) -> f64),
+}
+
+impl GaussianLsf<'_> {
+    fn sigma_at(&self, coord: f64) -> Result<f64, SpectrumError> {
+        let sigma = match self {
+            Self::ConstantSigma(s) => *s,
+            Self::ConstantFwhm(fwhm) => *fwhm / SIGMA_TO_FWHM,
+            Self::ConstantR(r) => {
+                if !r.is_finite() || *r <= 0.0 {
+                    return Err(SpectrumError::InvalidLsf(
+                        "resolving power R must be positive and finite",
+                    ));
+                }
+                coord.abs() / (*r * SIGMA_TO_FWHM)
+            }
+            Self::VariableR(r_fn) => {
+                let r = r_fn(coord);
+                if !r.is_finite() || r <= 0.0 {
+                    return Err(SpectrumError::InvalidLsf(
+                        "resolving power R(x) must be positive and finite",
+                    ));
+                }
+                coord.abs() / (r * SIGMA_TO_FWHM)
+            }
+        };
+        if !sigma.is_finite() || sigma <= 0.0 {
+            return Err(SpectrumError::InvalidLsf(
+                "Gaussian LSF width must be positive and finite",
+            ));
+        }
+        Ok(sigma)
+    }
+}
+
+/// Stitches multiple spectra into a single ascending spectrum of disjoint bins.
+///
+/// All input spectra must share the same [`SpectralUnit`] and [`FluxUnit`]. Where windows
+/// overlap, the window extending to shorter wavelength owns the overlap (ties broken by
+/// input order), while partially covered bins retain their flux over the uncovered interval.
+/// Gaps between windows are preserved as masked (`NaN`) gap bins so explicit bin edges
+/// remain exact.
+///
+/// # Errors
+/// Returns [`SpectrumError::EmptySpectrum`] if `spectra` is empty,
+/// [`SpectrumError::UnitMismatch`] if units differ across windows, or
+/// [`SpectrumError::SingleChannelEdges`] if any window lacks inferable bin edges.
+pub fn stitch_spectra(spectra: &[&Spectrum]) -> Result<Spectrum, SpectrumError> {
+    let Some(&first) = spectra.first() else {
+        return Err(SpectrumError::EmptySpectrum);
+    };
+    let unit = first.spectral_axis.unit();
+    let flux_unit = first.flux_unit;
+    let all_have_unc = spectra.iter().all(|s| s.uncertainty.is_some());
+
+    let mut windows = Vec::with_capacity(spectra.len());
+    for (order, &spec) in spectra.iter().enumerate() {
+        if spec.spectral_axis.unit() != unit {
+            return Err(SpectrumError::UnitMismatch(
+                "all stitched spectra must share the same spectral unit",
+            ));
+        }
+        if spec.flux_unit != flux_unit {
+            return Err(SpectrumError::UnitMismatch(
+                "all stitched spectra must share the same flux unit",
+            ));
+        }
+        let asc = spec.ascending();
+        let edges = asc.spectral_axis.bin_edges()?;
+        windows.push((order, asc, edges));
+    }
+
+    let shorter_wave_is_higher = unit.is_frequency() || unit.is_wavenumber();
+    let disjoint = collect_disjoint_bins(&mut windows, shorter_wave_is_higher, all_have_unc);
+    if disjoint.is_empty() {
+        return Err(SpectrumError::EmptySpectrum);
+    }
+
+    assemble_stitched_spectrum(
+        &disjoint,
+        unit,
+        flux_unit,
+        first.spectral_axis.rest(),
+        first.spectral_axis.doppler(),
+        all_have_unc,
+    )
+}
+
+struct DisjointBin {
+    lo: f64,
+    hi: f64,
+    flux: f64,
+    unc: f64,
+    masked: bool,
+}
+
+fn collect_disjoint_bins(
+    windows: &mut [(usize, Spectrum, RVector)],
+    shorter_wave_is_higher: bool,
+    all_have_unc: bool,
+) -> Vec<DisjointBin> {
+    let mut bins = Vec::new();
+    if shorter_wave_is_higher {
+        windows.sort_by(|a, b| {
+            let a_max = a.2[a.2.len() - 1];
+            let b_max = b.2[b.2.len() - 1];
+            b_max.total_cmp(&a_max).then_with(|| a.0.cmp(&b.0))
+        });
+        let mut upper_limit = f64::INFINITY;
+        for (_, spec, edges) in windows.iter() {
+            for idx in (0..spec.len()).rev() {
+                let lo = edges[idx];
+                let hi = edges[idx + 1].min(upper_limit);
+                if lo < hi {
+                    bins.push(DisjointBin {
+                        lo,
+                        hi,
+                        flux: spec.flux[idx],
+                        unc: if all_have_unc {
+                            spec.uncertainty.as_ref().map_or(0.0, |u| u[idx])
+                        } else {
+                            0.0
+                        },
+                        masked: spec.is_masked(idx),
+                    });
+                }
+            }
+            upper_limit = upper_limit.min(edges[0]);
+        }
+        bins.reverse();
+    } else {
+        windows.sort_by(|a, b| {
+            let a_min = a.2[0];
+            let b_min = b.2[0];
+            a_min.total_cmp(&b_min).then_with(|| a.0.cmp(&b.0))
+        });
+        let mut lower_limit = f64::NEG_INFINITY;
+        for (_, spec, edges) in windows.iter() {
+            for idx in 0..spec.len() {
+                let lo = edges[idx].max(lower_limit);
+                let hi = edges[idx + 1];
+                if lo < hi {
+                    bins.push(DisjointBin {
+                        lo,
+                        hi,
+                        flux: spec.flux[idx],
+                        unc: if all_have_unc {
+                            spec.uncertainty.as_ref().map_or(0.0, |u| u[idx])
+                        } else {
+                            0.0
+                        },
+                        masked: spec.is_masked(idx),
+                    });
+                }
+            }
+            lower_limit = lower_limit.max(edges[edges.len() - 1]);
+        }
+    }
+    bins
+}
+
+fn assemble_stitched_spectrum(
+    bins: &[DisjointBin],
+    unit: SpectralUnit,
+    flux_unit: FluxUnit,
+    rest: Option<SpectralCoord>,
+    doppler: Option<DopplerConvention>,
+    all_have_unc: bool,
+) -> Result<Spectrum, SpectrumError> {
+    let mut edges = Vec::with_capacity(bins.len() + 1);
+    let mut fluxes = Vec::with_capacity(bins.len());
+    let mut uncs = Vec::with_capacity(bins.len());
+    let mut masks = Vec::with_capacity(bins.len());
+    let mut any_masked = false;
+
+    edges.push(bins[0].lo);
+    let mut prev_hi = bins[0].lo;
+
+    for bin in bins {
+        if bin.lo > prev_hi {
+            edges.push(bin.lo);
+            fluxes.push(f64::NAN);
+            uncs.push(0.0);
+            masks.push(true);
+            any_masked = true;
+        }
+        edges.push(bin.hi);
+        fluxes.push(bin.flux);
+        uncs.push(bin.unc);
+        masks.push(bin.masked);
+        any_masked |= bin.masked;
+        prev_hi = bin.hi;
+    }
+
+    let mut axis = SpectralAxis::from_edges(RVector::from_vec(edges), unit)?;
+    if let (Some(r), Some(d)) = (rest, doppler) {
+        axis = axis.with_rest(r, d)?;
+    }
+    let mut spec = Spectrum::new(axis, RVector::from_vec(fluxes), flux_unit)?;
+    if all_have_unc {
+        spec = spec.with_uncertainty(RVector::from_vec(uncs))?;
+    }
+    if any_masked {
+        spec = spec.with_mask(masks)?;
+    }
+    Ok(spec)
+}
+
+fn resample_ascending(
+    src: &Spectrum,
+    tgt: &SpectralAxis,
+    in_edges: &RVector,
+    out_edges: &RVector,
+    mode: ExtrapolationMode,
+) -> Result<Spectrum, SpectrumError> {
+    let n_in = src.len();
+    let n_out = tgt.len();
+    let in_lo = in_edges[0];
+    let in_hi = in_edges[n_in];
+    let edge_tol = 1e-12 * (in_hi - in_lo);
+
+    let mut out_flux = Vec::with_capacity(n_out);
+    let mut out_unc = Vec::with_capacity(n_out);
+    let mut out_mask = Vec::with_capacity(n_out);
+    let mut kept_indices = Vec::with_capacity(n_out);
+    let has_unc = src.uncertainty.is_some();
+    let mut any_masked = false;
+    let mut cursor = 0_usize;
+
+    for j in 0..n_out {
+        let a = out_edges[j];
+        let b = out_edges[j + 1];
+
+        if a < in_lo - edge_tol || b > in_hi + edge_tol {
+            match mode {
+                ExtrapolationMode::Truncate => continue,
+                ExtrapolationMode::ZeroFill => {
+                    kept_indices.push(j);
+                    out_flux.push(0.0);
+                    out_unc.push(0.0);
+                    out_mask.push(false);
+                }
+                ExtrapolationMode::NanFill => {
+                    kept_indices.push(j);
+                    out_flux.push(f64::NAN);
+                    out_unc.push(0.0);
+                    out_mask.push(true);
+                    any_masked = true;
+                }
+            }
+            continue;
+        }
+
+        while cursor < n_in && in_edges[cursor + 1] <= a {
+            cursor += 1;
+        }
+
+        let mut i = cursor;
+        let mut w_sum = 0.0;
+        let mut f_sum = 0.0;
+        let mut var_sum = 0.0;
+        while i < n_in && in_edges[i] < b {
+            let overlap = in_edges[i + 1].min(b) - in_edges[i].max(a);
+            if overlap > 0.0 && !src.is_masked(i) {
+                w_sum += overlap;
+                f_sum += overlap * src.flux[i];
+                if let Some(u) = &src.uncertainty {
+                    let s = overlap * u[i];
+                    var_sum += s * s;
+                }
+            }
+            i += 1;
+        }
+
+        kept_indices.push(j);
+        if w_sum > 0.0 {
+            out_flux.push(f_sum / w_sum);
+            out_unc.push(var_sum.sqrt() / w_sum);
+            out_mask.push(false);
+        } else {
+            out_flux.push(f64::NAN);
+            out_unc.push(0.0);
+            out_mask.push(true);
+            any_masked = true;
+        }
+    }
+
+    if kept_indices.is_empty() {
+        return Err(SpectrumError::EmptySpectrum);
+    }
+
+    let axis = if kept_indices.len() == n_out {
+        tgt.clone()
+    } else {
+        tgt.slice_indices(&kept_indices)
+    };
+    let mut spec = Spectrum::new(axis, RVector::from_vec(out_flux), src.flux_unit)?;
+    if has_unc {
+        spec = spec.with_uncertainty(RVector::from_vec(out_unc))?;
+    }
+    if any_masked {
+        spec = spec.with_mask(out_mask)?;
+    }
+    Ok(spec)
+}
+
+fn convolve_gaussian_ascending(
+    src: &Spectrum,
+    tgt: &SpectralAxis,
+    lsf: GaussianLsf<'_>,
+) -> Result<Spectrum, SpectrumError> {
+    const HALF_SUPPORT_SIGMA: f64 = 5.0;
+
+    let src_x = src.spectral_axis.values();
+    let src_slice = src_x.as_slice().unwrap_or(&[]);
+    let widths = if src.len() >= 2 || src.spectral_axis.edges.is_some() {
+        src.spectral_axis.channel_widths()?
+    } else {
+        RVector::from_elem(1, 1.0)
+    };
+
+    let n_out = tgt.len();
+    let has_unc = src.uncertainty.is_some();
+    let mut out_flux = RVector::zeros(n_out);
+    let mut out_unc = RVector::zeros(n_out);
+    let mut out_mask = vec![false; n_out];
+    let mut any_masked = false;
+
+    for (k, &x0) in tgt.values().iter().enumerate() {
+        let sigma = lsf.sigma_at(x0)?;
+        let half_span = HALF_SUPPORT_SIGMA * sigma;
+        let lo = src_slice.partition_point(|&x| x < x0 - half_span);
+        let hi = src_slice.partition_point(|&x| x <= x0 + half_span);
+
+        let inv_sigma = 1.0 / sigma;
+        let mut w_sum = 0.0;
+        let mut f_sum = 0.0;
+        let mut var_sum = 0.0;
+        for j in lo..hi {
+            if src.is_masked(j) {
+                continue;
+            }
+            let z = (src_slice[j] - x0) * inv_sigma;
+            let weight = (-0.5 * z * z).exp() * widths[j];
+            w_sum += weight;
+            f_sum += weight * src.flux[j];
+            if let Some(u) = &src.uncertainty {
+                let s = weight * u[j];
+                var_sum += s * s;
+            }
+        }
+
+        if w_sum > 0.0 {
+            out_flux[k] = f_sum / w_sum;
+            out_unc[k] = var_sum.sqrt() / w_sum;
+        } else {
+            out_flux[k] = f64::NAN;
+            out_mask[k] = true;
+            any_masked = true;
+        }
+    }
+
+    let mut spec = Spectrum::new(tgt.clone(), out_flux, src.flux_unit)?;
+    if has_unc {
+        spec = spec.with_uncertainty(out_unc)?;
+    }
+    if any_masked {
+        spec = spec.with_mask(out_mask)?;
+    }
+    Ok(spec)
 }
 
 fn validate_axis_slice(values: &[f64], unit: SpectralUnit) -> Result<(), SpectrumError> {
@@ -982,8 +1504,11 @@ fn convert_vector(
 mod tests {
     use planetes_ext::types::RVector;
 
-    use super::{DopplerConvention, FluxUnit, SpectralUnit, SpectrumError};
+    use super::{
+        DopplerConvention, ExtrapolationMode, FluxUnit, GaussianLsf, SpectralUnit, SpectrumError,
+    };
     use super::{SpectralAxis, SpectralCoord, Spectrum};
+    use super::stitch_spectra;
 
     #[test]
     fn matches_doppler_radio_optical_and_relativistic_benchmarks() {
@@ -1161,5 +1686,197 @@ mod tests {
                 .with_uncertainty(RVector::from_vec(vec![0.1, -0.1, 0.1, 0.1])),
             Err(SpectrumError::InvalidUncertainty)
         ));
+    }
+
+    #[test]
+    fn resamples_flux_conservingly_with_exact_overlap_and_extrapolation_modes() {
+        // Non-uniform input grid: centers [2, 4, 12, 16, 20] nm -> edges [1, 3, 8, 14, 18, 22].
+        let in_axis = SpectralAxis::from_centers(
+            RVector::from_vec(vec![2.0, 4.0, 12.0, 16.0, 20.0]),
+            SpectralUnit::Nanometer,
+        )
+        .unwrap();
+        let in_flux = RVector::from_vec(vec![1.0, 3.0, 7.0, 6.0, 20.0]);
+        let in_unc = RVector::from_vec(vec![0.5, 0.5, 0.5, 0.5, 0.5]);
+        let spec = Spectrum::new(in_axis, in_flux, FluxUnit::MilliJy)
+            .unwrap()
+            .with_uncertainty(in_unc)
+            .unwrap();
+
+        let target = SpectralAxis::from_centers(
+            RVector::from_vec(vec![1.0, 5.0, 9.0, 13.0, 14.0, 17.0, 21.0, 22.0, 23.0]),
+            SpectralUnit::Nanometer,
+        )
+        .unwrap();
+
+        let nan_res = spec
+            .resample_flux_conserving(&target, ExtrapolationMode::NanFill)
+            .unwrap();
+        assert!(nan_res.is_masked(0));
+        assert!(nan_res.is_masked(7));
+        assert!(nan_res.is_masked(8));
+        let expected_interior = [3.0, 6.0, 7.0, 6.25, 10.0, 20.0];
+        for (k, &exp) in expected_interior.iter().enumerate() {
+            assert!((nan_res.flux()[k + 1] - exp).abs() < 1e-12);
+        }
+
+        // Exact flux conservation on matching outer bin edges [1, 22] with arbitrary interior edges.
+        let exact_target = SpectralAxis::from_edges(
+            RVector::from_vec(vec![1.0, 5.5, 11.0, 15.0, 22.0]),
+            SpectralUnit::Nanometer,
+        )
+        .unwrap();
+        let conserved = spec
+            .resample_flux_conserving(&exact_target, ExtrapolationMode::Truncate)
+            .unwrap();
+        let in_widths = spec.spectral_axis().channel_widths().unwrap();
+        let out_widths = conserved.spectral_axis().channel_widths().unwrap();
+        let in_integral: f64 = spec
+            .flux()
+            .iter()
+            .zip(in_widths.iter())
+            .map(|(f, w)| f * w)
+            .sum();
+        let out_integral: f64 = conserved
+            .flux()
+            .iter()
+            .zip(out_widths.iter())
+            .map(|(f, w)| f * w)
+            .sum();
+        assert!((in_integral - out_integral).abs() < 1e-12);
+
+        // Variance propagation: combining two equal-width bins with sigma = 0.5 yields 0.5 / sqrt(2).
+        let u_axis = SpectralAxis::from_edges(
+            RVector::from_vec(vec![0.0, 1.0, 2.0, 3.0, 4.0]),
+            SpectralUnit::KilometersPerSecond,
+        )
+        .unwrap();
+        let u_spec = Spectrum::new(
+            u_axis,
+            RVector::from_vec(vec![2.0, 4.0, 6.0, 8.0]),
+            FluxUnit::Jy,
+        )
+        .unwrap()
+        .with_uncertainty(RVector::from_vec(vec![0.5, 0.5, 0.5, 0.5]))
+        .unwrap();
+        let coarse = SpectralAxis::from_edges(
+            RVector::from_vec(vec![0.0, 2.0, 4.0]),
+            SpectralUnit::KilometersPerSecond,
+        )
+        .unwrap();
+        let rebinned = u_spec
+            .resample_flux_conserving(&coarse, ExtrapolationMode::Truncate)
+            .unwrap();
+        assert!((rebinned.flux()[0] - 3.0).abs() < 1e-12);
+        assert!((rebinned.flux()[1] - 7.0).abs() < 1e-12);
+        assert!((rebinned.uncertainty().unwrap()[0] - 0.5 / 2.0_f64.sqrt()).abs() < 1e-12);
+
+        // ZeroFill and descending target order.
+        let zero_res = spec
+            .resample_flux_conserving(&target.reversed(), ExtrapolationMode::ZeroFill)
+            .unwrap();
+        assert!(!zero_res.spectral_axis().is_ascending());
+        assert_eq!(zero_res.flux()[0], 0.0);
+        assert_eq!(zero_res.flux()[8], 0.0);
+        assert!((zero_res.flux()[7] - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn smooths_and_convolves_gaussian_lsf_with_constant_and_variable_r() {
+        // Analytic Gaussian-with-Gaussian convolution: sigma_out = sqrt(sigma_line^2 + sigma_lsf^2).
+        let n = 401;
+        let v = RVector::linspace(-20.0, 20.0, n);
+        let sigma_line = 1.5_f64;
+        let sigma_lsf = 2.0_f64;
+        let flux = v.mapv(|x| (-0.5 * (x / sigma_line).powi(2)).exp());
+        let sigma_in = RVector::from_elem(n, 0.1);
+
+        let axis = SpectralAxis::from_centers(v.clone(), SpectralUnit::KilometersPerSecond).unwrap();
+        let spec = Spectrum::new(axis, flux, FluxUnit::Jy)
+            .unwrap()
+            .with_uncertainty(sigma_in)
+            .unwrap();
+
+        let smoothed = spec
+            .smooth_gaussian(GaussianLsf::ConstantSigma(sigma_lsf))
+            .unwrap();
+
+        let expected_sigma = sigma_line.hypot(sigma_lsf);
+        let expected_peak = sigma_line / expected_sigma;
+        let mid = n / 2;
+        assert!((smoothed.flux()[mid] - expected_peak).abs() < 1e-5);
+
+        // Integrated flux conserved and noise strictly reduced by smoothing.
+        let w = spec.spectral_axis().channel_widths().unwrap();
+        let area_in: f64 = spec.flux().iter().zip(w.iter()).map(|(f, dw)| f * dw).sum();
+        let area_out: f64 = smoothed
+            .flux()
+            .iter()
+            .zip(w.iter())
+            .map(|(f, dw)| f * dw)
+            .sum();
+        assert!((area_in - area_out).abs() / area_in < 1e-5);
+        assert!(smoothed.uncertainty().unwrap()[mid] < 0.04);
+
+        // Variable-R LSF on a wavelength grid: R(lambda) increases with lambda -> narrower line at redder lambda.
+        let lam = RVector::linspace(10.0, 20.0, 1001);
+        let lam_axis = SpectralAxis::from_centers(lam.clone(), SpectralUnit::Micrometer).unwrap();
+        let lines = lam.mapv(|l| {
+            let g1 = (-0.5 * ((l - 12.0) / 0.01).powi(2)).exp();
+            let g2 = (-0.5 * ((l - 18.0) / 0.01).powi(2)).exp();
+            g1 + g2
+        });
+        let ir_spec = Spectrum::new(lam_axis, lines, FluxUnit::Jy).unwrap();
+        let r_fn = |l: f64| 100.0 * l;
+        let conv = ir_spec
+            .smooth_gaussian(GaussianLsf::VariableR(&r_fn))
+            .unwrap();
+        // Since R(l) = 100 * l, FWHM = l / R(l) = 0.01 um is constant across both lines!
+        let peak_12 = conv.flux()[200];
+        let peak_18 = conv.flux()[800];
+        assert!((peak_12 - peak_18).abs() / peak_12 < 1e-4);
+
+        // Resolving power R is rejected on velocity axes.
+        assert!(matches!(
+            spec.smooth_gaussian(GaussianLsf::ConstantR(1000.0)),
+            Err(SpectrumError::InvalidLsf(_))
+        ));
+    }
+
+    #[test]
+    fn stitches_overlapping_and_gapped_spectral_windows() {
+        // Two overlapping frequency windows [10, 11] and [10.5, 11.5]:
+        // higher frequency (shorter wavelength) owns [10.5, 11.0], total union width = 1.5.
+        let a1 = SpectralAxis::from_edges(RVector::from_vec(vec![10.0, 11.0]), SpectralUnit::GHz)
+            .unwrap();
+        let s1 = Spectrum::new(a1, RVector::from_vec(vec![2.0]), FluxUnit::Jy).unwrap();
+        let a2 = SpectralAxis::from_edges(RVector::from_vec(vec![10.5, 11.5]), SpectralUnit::GHz)
+            .unwrap();
+        let s2 = Spectrum::new(a2, RVector::from_vec(vec![5.0]), FluxUnit::Jy).unwrap();
+
+        let stitched = stitch_spectra(&[&s1, &s2]).unwrap();
+        assert_eq!(
+            stitched.spectral_axis().bin_edges().unwrap().as_slice().unwrap(),
+            &[10.0, 10.5, 11.5]
+        );
+        assert_eq!(stitched.flux().as_slice().unwrap(), &[2.0, 5.0]);
+        let total_width: f64 = stitched.spectral_axis().channel_widths().unwrap().sum();
+        assert!((total_width - 1.5).abs() < 1e-12);
+
+        // Gapped windows preserve the gap as a masked NaN bin.
+        let a3 = SpectralAxis::from_edges(RVector::from_vec(vec![13.0, 14.0]), SpectralUnit::GHz)
+            .unwrap();
+        let s3 = Spectrum::new(a3, RVector::from_vec(vec![7.0]), FluxUnit::Jy).unwrap();
+        let gapped = stitch_spectra(&[&s1, &s3]).unwrap();
+        assert_eq!(gapped.len(), 3);
+        assert_eq!(
+            gapped.spectral_axis().bin_edges().unwrap().as_slice().unwrap(),
+            &[10.0, 11.0, 13.0, 14.0]
+        );
+        assert!(!gapped.is_masked(0));
+        assert!(gapped.is_masked(1));
+        assert!(!gapped.is_masked(2));
+        assert_eq!(gapped.flux()[0], 2.0);
+        assert_eq!(gapped.flux()[2], 7.0);
     }
 }
