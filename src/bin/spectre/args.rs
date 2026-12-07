@@ -43,12 +43,46 @@ pub enum OutputFormat {
 pub enum SourceCommand {
     /// Query a CDMS `.cat` catalog by species tag or local file.
     Cdms(CdmsArgs),
+    /// Query HITRAN line-by-line transitions by isotopologue/formula or local `.par` file.
+    Hitran(HitranArgs),
     /// Query a JPL `.cat` catalog by species tag or local file.
     Jpl(JplArgs),
     /// Query a LAMDA molecular data file by dataset name or local path.
     Lamda(LamdaArgs),
     /// Query a LIDA ice spectrum or optical-constants export.
     Lida(LidaArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HitranArgs {
+    /// Global isotopologue ID (e.g. `1` or `1,2`), `MOL:ISO` pair (e.g. `5:1`),
+    /// molecule/isotopologue formula (e.g. `CO`, `H2O`), or local `.par` file path.
+    /// Existing local files take precedence; use `./NAME` to require a local file.
+    pub source: OsString,
+
+    /// Minimum vacuum wavenumber in cm^-1 (required for remote queries).
+    #[arg(long)]
+    pub min: Option<f64>,
+
+    /// Maximum vacuum wavenumber in cm^-1 (required for remote queries).
+    #[arg(long)]
+    pub max: Option<f64>,
+
+    /// Filter output rows by HITRAN molecule ID (1..=99).
+    #[arg(long)]
+    pub molecule: Option<u8>,
+
+    /// Filter output rows by local isotopologue number within the molecule (1..=12).
+    #[arg(long)]
+    pub isotopologue: Option<u8>,
+
+    /// Minimum line strength S(296 K) in cm^-1 / (molecule cm^-2).
+    #[arg(long = "min-intensity")]
+    pub min_intensity: Option<f64>,
+
+    /// Save the downloaded HITRAN `.par` file to this path.
+    #[arg(long)]
+    pub save: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -289,6 +323,40 @@ mod tests {
         assert_eq!(lamda.max, Some(350.0));
         assert!(lamda.partners);
         assert_eq!(lamda.save.as_deref(), Some(Path::new("co.dat")));
+    }
+
+    #[test]
+    fn parses_hitran_query_with_filters_and_save() {
+        let cli = Cli::try_parse_from([
+            "spectre",
+            "query",
+            "hitran",
+            "5:1",
+            "--min",
+            "2140",
+            "--max",
+            "2150",
+            "--molecule",
+            "5",
+            "--isotopologue",
+            "1",
+            "--min-intensity",
+            "1e-22",
+            "--save",
+            "co.par",
+        ])
+        .unwrap();
+        let Command::Query(query) = cli.command;
+        let SourceCommand::Hitran(hitran) = query.source else {
+            panic!("expected HITRAN subcommand");
+        };
+        assert_eq!(hitran.source, "5:1");
+        assert_eq!(hitran.min, Some(2140.0));
+        assert_eq!(hitran.max, Some(2150.0));
+        assert_eq!(hitran.molecule, Some(5));
+        assert_eq!(hitran.isotopologue, Some(1));
+        assert_eq!(hitran.min_intensity, Some(1e-22));
+        assert_eq!(hitran.save.as_deref(), Some(Path::new("co.par")));
     }
 
     #[test]

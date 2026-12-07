@@ -72,4 +72,39 @@ impl HttpClient {
             Ok(response.bytes().await?.to_vec())
         })
     }
+
+    /// Reads a response body while accepting the exact 1-byte-per-line EOF
+    /// deficit produced when a server reports a CRLF Content-Length for an LF body.
+    pub fn get_bytes_allowing_lf_deficit(&self, url: &Url) -> Result<Vec<u8>, HttpError> {
+        self.runtime.block_on(async {
+            let mut response = self.client.get(url.clone()).send().await?;
+            if !response.status().is_success() {
+                return Err(HttpError::Status {
+                    url: url.clone(),
+                    status: response.status(),
+                });
+            }
+            let expected = response.content_length();
+            let mut body = Vec::new();
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                    Ok(None) => return Ok(body),
+                    Err(error) => {
+                        let lines = body
+                            .iter()
+                            .fold(0_u64, |count, &byte| count + u64::from(byte == b'\n'));
+                        let actual = body.len() as u64;
+                        if (error.is_body() || error.is_decode())
+                            && body.ends_with(b"\n")
+                            && expected == Some(actual + lines)
+                        {
+                            return Ok(body);
+                        }
+                        return Err(HttpError::Request(error));
+                    }
+                }
+            }
+        })
+    }
 }

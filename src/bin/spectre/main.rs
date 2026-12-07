@@ -3,6 +3,7 @@
 mod args;
 mod cat;
 mod format;
+mod hitran;
 mod http;
 mod lamda;
 mod lida;
@@ -46,6 +47,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     match cli.command {
         Command::Query(QueryArgs { format, source }) => match source {
             SourceCommand::Cdms(args) => cat::run_cdms(&args, format, &mut output)?,
+            SourceCommand::Hitran(args) => hitran::run(&args, format, &mut output)?,
             SourceCommand::Jpl(args) => cat::run_jpl(&args, format, &mut output)?,
             SourceCommand::Lamda(args) => lamda::run(&args, format, &mut output)?,
             SourceCommand::Lida(args) => lida::run(&args, format, &mut output)?,
