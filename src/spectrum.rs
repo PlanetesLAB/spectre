@@ -46,6 +46,9 @@ pub enum SpectrumError {
 
     #[error("invalid line-spread function: {0}")]
     InvalidLsf(&'static str),
+
+    #[error("insufficient unmasked channels: {0}")]
+    InsufficientChannels(&'static str),
 }
 
 /// Physical unit of a one-dimensional spectral axis.
@@ -998,6 +1001,440 @@ impl Spectrum {
         self.convolve_gaussian_onto(&self.spectral_axis, lsf)
     }
 
+    /// Estimates a continuum baseline evaluated at every channel of `self`.
+    ///
+    /// If `windows` is `Some`, only unmasked channels falling inside at least one
+    /// `(lo, hi)` interval (in the spectrum's current [`SpectralUnit`]) are used to fit
+    /// the baseline. If `None`, all unmasked channels are used.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::InsufficientChannels`] if too few unmasked channels are
+    /// selected for the chosen [`BaselineModel`].
+    pub fn estimate_continuum(
+        &self,
+        model: BaselineModel,
+        windows: Option<&[(f64, f64)]>,
+    ) -> Result<RVector, SpectrumError> {
+        let selected = self.select_window_indices(windows);
+        if selected.is_empty() {
+            return Err(SpectrumError::InsufficientChannels(
+                "continuum estimation requires at least one unmasked channel",
+            ));
+        }
+
+        let x = self.spectral_axis.values();
+        match model {
+            BaselineModel::Median => {
+                let mut vals: Vec<f64> = selected.iter().map(|&i| self.flux[i]).collect();
+                let med = median_in_place(&mut vals);
+                Ok(RVector::from_elem(self.len(), med))
+            }
+            BaselineModel::LinearEndpoints => {
+                let first = selected[0];
+                let last = selected[selected.len() - 1];
+                let x0 = x[first];
+                let x1 = x[last];
+                let y0 = self.flux[first];
+                let y1 = self.flux[last];
+                if first == last || (x1 - x0).abs() == 0.0 {
+                    return Ok(RVector::from_elem(self.len(), y0));
+                }
+                let slope = (y1 - y0) / (x1 - x0);
+                Ok(x.mapv(|xi| (xi - x0).mul_add(slope, y0)))
+            }
+            BaselineModel::Polynomial(degree) => {
+                let n_params = degree + 1;
+                if selected.len() < n_params {
+                    return Err(SpectrumError::InsufficientChannels(
+                        "polynomial baseline requires at least degree + 1 unmasked channels",
+                    ));
+                }
+                fit_polynomial_baseline(self, &selected, degree)
+            }
+        }
+    }
+
+    /// Returns a continuum-subtracted copy of `self` using [`Self::estimate_continuum`].
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::InsufficientChannels`] if the baseline cannot be fitted.
+    pub fn subtract_continuum(
+        &self,
+        model: BaselineModel,
+        windows: Option<&[(f64, f64)]>,
+    ) -> Result<Self, SpectrumError> {
+        let continuum = self.estimate_continuum(model, windows)?;
+        let flux = &self.flux - &continuum;
+        Ok(Self {
+            spectral_axis: self.spectral_axis.clone(),
+            flux,
+            flux_unit: self.flux_unit,
+            uncertainty: self.uncertainty.clone(),
+            mask: self.mask.clone(),
+        })
+    }
+
+    /// Replaces a constant traced continuum with a sloping linear continuum joining
+    /// `first_continuum` at channel `0` and `last_continuum` at the final channel,
+    /// preserving the signed line excess relative to `traced_continuum`.
+    ///
+    /// Returns the continuum-replaced spectrum together with the per-channel replacement
+    /// continuum vector.
+    #[must_use]
+    pub fn replace_continuum(
+        &self,
+        traced_continuum: f64,
+        first_continuum: f64,
+        last_continuum: f64,
+    ) -> (Self, RVector) {
+        let n = self.len();
+        let intervals = n.saturating_sub(1);
+        let mut flux = RVector::zeros(n);
+        let mut continuum = RVector::zeros(n);
+
+        for i in 0..n {
+            let from_last = intervals - i;
+            let weight = usize_to_f64(i.min(from_last)) / usize_to_f64(intervals.max(1));
+            let c_i = if i <= from_last {
+                weight.mul_add(last_continuum - first_continuum, first_continuum)
+            } else {
+                weight.mul_add(first_continuum - last_continuum, last_continuum)
+            };
+            let total = self.flux[i];
+            let excess = total - traced_continuum;
+            let delta_c = c_i - traced_continuum;
+            // Add the smaller change to limit floating-point cancellation.
+            flux[i] = if delta_c.abs() < excess.abs() {
+                total + delta_c
+            } else {
+                c_i + excess
+            };
+            continuum[i] = c_i;
+        }
+
+        let replaced = Self {
+            spectral_axis: self.spectral_axis.clone(),
+            flux,
+            flux_unit: self.flux_unit,
+            uncertainty: self.uncertainty.clone(),
+            mask: self.mask.clone(),
+        };
+        (replaced, continuum)
+    }
+
+    /// Estimates the root-mean-square noise $\sqrt{\frac{1}{N} \sum_{i} f_{i}^{2}}$
+    /// over unmasked channels (optionally restricted to line-free `windows`).
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::InsufficientChannels`] if no unmasked channels are selected.
+    pub fn estimate_rms(&self, windows: Option<&[(f64, f64)]>) -> Result<f64, SpectrumError> {
+        let selected = self.select_window_indices(windows);
+        if selected.is_empty() {
+            return Err(SpectrumError::InsufficientChannels(
+                "RMS estimation requires at least one unmasked channel",
+            ));
+        }
+        let mut sum_sq = CompensatedSum::default();
+        for &i in &selected {
+            let v = self.flux[i];
+            sum_sq.add(v * v);
+        }
+        Ok((sum_sq.total() / usize_to_f64(selected.len())).sqrt())
+    }
+
+    /// Estimates robust Gaussian-equivalent noise via the median absolute deviation:
+    /// $\hat{\sigma} = 1.482602218505602 \times \operatorname{median}(|f_{i} - \operatorname{median}(f)|)$.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::InsufficientChannels`] if no unmasked channels are selected.
+    pub fn estimate_mad_std(&self, windows: Option<&[(f64, f64)]>) -> Result<f64, SpectrumError> {
+        const MAD_TO_STD: f64 = 1.482_602_218_505_602;
+
+        let selected = self.select_window_indices(windows);
+        if selected.is_empty() {
+            return Err(SpectrumError::InsufficientChannels(
+                "MAD noise estimation requires at least one unmasked channel",
+            ));
+        }
+        let mut vals: Vec<f64> = selected.iter().map(|&i| self.flux[i]).collect();
+        let med = median_in_place(&mut vals);
+        for v in &mut vals {
+            *v = (*v - med).abs();
+        }
+        Ok(MAD_TO_STD * median_in_place(&mut vals))
+    }
+
+    /// Computes the signed integrated flux $\sum_{i} f_{i} \Delta x_{i}$ over all unmasked
+    /// channels in units of [`Self::flux_unit`] $\times$ [`SpectralAxis::unit`].
+    ///
+    /// Uses compensated summation to preserve accuracy when emission and absorption cancel,
+    /// and propagates $1\sigma$ uncertainties as $\sqrt{\sum_{i} (\Delta x_{i} \sigma_{i})^{2}}$.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::SingleChannelEdges`] if channel widths cannot be inferred,
+    /// or [`SpectrumError::InsufficientChannels`] if all channels are masked.
+    pub fn integrated_flux(&self) -> Result<Measurement, SpectrumError> {
+        let widths = self.spectral_axis.channel_widths()?;
+        let mut sum = CompensatedSum::default();
+        let mut var_sum = 0.0;
+        let mut count = 0_usize;
+
+        for i in 0..self.len() {
+            if self.is_masked(i) {
+                continue;
+            }
+            let w = widths[i];
+            sum.add(self.flux[i] * w);
+            if let Some(u) = &self.uncertainty {
+                let term = w * u[i];
+                var_sum += term * term;
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(SpectrumError::InsufficientChannels(
+                "integrated flux requires at least one unmasked channel",
+            ));
+        }
+        Ok(Measurement {
+            value: sum.total(),
+            uncertainty: self.uncertainty.as_ref().map(|_| var_sum.sqrt()),
+        })
+    }
+
+    /// Computes the trapezoidal integral $\sum \frac{1}{2} (f_{i} + f_{i+1}) |x_{i+1} - x_{i}|$
+    /// across unmasked channels, with propagated $1\sigma$ uncertainty when uncertainties are set.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::InsufficientChannels`] if fewer than two unmasked channels exist.
+    pub fn integrated_flux_trapezoidal(&self) -> Result<Measurement, SpectrumError> {
+        let valid: Vec<usize> = (0..self.len()).filter(|&i| !self.is_masked(i)).collect();
+        if valid.len() < 2 {
+            return Err(SpectrumError::InsufficientChannels(
+                "trapezoidal integration requires at least two unmasked channels",
+            ));
+        }
+
+        let x = self.spectral_axis.values();
+        let mut sum = CompensatedSum::default();
+        let mut weights = vec![0.0; valid.len()];
+        for k in 0..(valid.len() - 1) {
+            let i0 = valid[k];
+            let i1 = valid[k + 1];
+            let dx = (x[i1] - x[i0]).abs();
+            sum.add(f64::midpoint(self.flux[i0], self.flux[i1]) * dx);
+            weights[k] += 0.5 * dx;
+            weights[k + 1] += 0.5 * dx;
+        }
+        let uncertainty = self.uncertainty.as_ref().map(|u| {
+            let var: f64 = valid
+                .iter()
+                .zip(&weights)
+                .map(|(&i, &w)| (w * u[i]).powi(2))
+                .sum();
+            var.sqrt()
+        });
+        Ok(Measurement {
+            value: sum.total(),
+            uncertainty,
+        })
+    }
+
+    /// Computes the signed channel-width-weighted spectral centroid
+    /// $\mu = \frac{\sum_{i} x_{i} f_{i} \Delta x_{i}}{\sum_{i} f_{i} \Delta x_{i}}$
+    /// over unmasked channels in [`SpectralAxis::unit`].
+    ///
+    /// Returns `Ok(None)` when the net integrated flux is zero. Propagates $1\sigma$
+    /// uncertainty as $\sigma_{\mu} = \frac{\sqrt{\sum_{i} ((x_{i} - \mu) \Delta x_{i} \sigma_{i})^{2}}}{|M_{0}|}$.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::SingleChannelEdges`] or [`SpectrumError::InsufficientChannels`]
+    /// if widths cannot be inferred or all channels are masked.
+    pub fn centroid(&self) -> Result<Option<Measurement>, SpectrumError> {
+        let widths = self.spectral_axis.channel_widths()?;
+        let x = self.spectral_axis.values();
+        let Some(first_valid) = (0..self.len()).find(|&i| !self.is_masked(i)) else {
+            return Err(SpectrumError::InsufficientChannels(
+                "centroid requires at least one unmasked channel",
+            ));
+        };
+        let origin = x[first_valid];
+
+        let mut m0 = CompensatedSum::default();
+        let mut m1 = CompensatedSum::default();
+        for i in 0..self.len() {
+            if self.is_masked(i) {
+                continue;
+            }
+            let contrib = self.flux[i] * widths[i];
+            m0.add(contrib);
+            m1.add((x[i] - origin) * contrib);
+        }
+
+        let flux_sum = m0.total();
+        if flux_sum == 0.0 {
+            return Ok(None);
+        }
+        let mu = origin + m1.total() / flux_sum;
+
+        let uncertainty = self.uncertainty.as_ref().map(|u| {
+            let mut var = 0.0;
+            for i in 0..self.len() {
+                if self.is_masked(i) {
+                    continue;
+                }
+                let term = (x[i] - mu) * widths[i] * u[i];
+                var += term * term;
+            }
+            var.sqrt() / flux_sum.abs()
+        });
+
+        Ok(Some(Measurement {
+            value: mu,
+            uncertainty,
+        }))
+    }
+
+    /// Computes the second-moment Gaussian dispersion
+    /// $\sigma = \sqrt{\frac{\sum_{i} (x_{i} - \mu)^{2} f_{i} \Delta x_{i}}{\sum_{i} f_{i} \Delta x_{i}}}$
+    /// over unmasked channels in [`SpectralAxis::unit`].
+    ///
+    /// Returns `Ok(None)` if the net flux is zero or the flux-weighted variance is non-positive.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::SingleChannelEdges`] or [`SpectrumError::InsufficientChannels`]
+    /// if widths cannot be inferred or all channels are masked.
+    pub fn gaussian_sigma_width(&self) -> Result<Option<Measurement>, SpectrumError> {
+        let Some(mu_meas) = self.centroid()? else {
+            return Ok(None);
+        };
+        let mu = mu_meas.value;
+        let widths = self.spectral_axis.channel_widths()?;
+        let x = self.spectral_axis.values();
+
+        let mut m0 = CompensatedSum::default();
+        let mut m2 = CompensatedSum::default();
+        for i in 0..self.len() {
+            if self.is_masked(i) {
+                continue;
+            }
+            let dx = x[i] - mu;
+            let contrib = self.flux[i] * widths[i];
+            m0.add(contrib);
+            m2.add(dx * dx * contrib);
+        }
+
+        let flux_sum = m0.total();
+        if flux_sum == 0.0 {
+            return Ok(None);
+        }
+        let sigma2 = m2.total() / flux_sum;
+        if sigma2 <= 0.0 || !sigma2.is_finite() {
+            return Ok(None);
+        }
+        let sigma = sigma2.sqrt();
+
+        let uncertainty = self.uncertainty.as_ref().map(|u| {
+            let mut var = 0.0;
+            for i in 0..self.len() {
+                if self.is_masked(i) {
+                    continue;
+                }
+                let dx = x[i] - mu;
+                let deriv = (dx * dx - sigma2) * widths[i];
+                let term = deriv * u[i];
+                var += term * term;
+            }
+            var.sqrt() / (2.0 * sigma * flux_sum.abs())
+        });
+
+        Ok(Some(Measurement {
+            value: sigma,
+            uncertainty,
+        }))
+    }
+
+    /// Computes the second-moment Gaussian $\mathrm{FWHM} = \sqrt{8 \ln 2}\,\sigma$
+    /// in [`SpectralAxis::unit`].
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::gaussian_sigma_width`].
+    pub fn gaussian_fwhm(&self) -> Result<Option<Measurement>, SpectrumError> {
+        Ok(self.gaussian_sigma_width()?.map(|m| Measurement {
+            value: m.value * SIGMA_TO_FWHM,
+            uncertainty: m.uncertainty.map(|u| u * SIGMA_TO_FWHM),
+        }))
+    }
+
+    /// Measures the non-parametric full width at half maximum ($\mathrm{FWHM}$) around the
+    /// peak unmasked channel using linear interpolation on both sides of the peak.
+    ///
+    /// Returns `Ok(None)` if the peak flux is non-positive.
+    ///
+    /// # Errors
+    /// Returns [`SpectrumError::InsufficientChannels`] if fewer than two unmasked channels exist.
+    pub fn fwhm(&self) -> Result<Option<f64>, SpectrumError> {
+        let asc = self.ascending();
+        let x = asc.spectral_axis.values();
+        let valid: Vec<(f64, f64)> = (0..asc.len())
+            .filter(|&i| !asc.is_masked(i))
+            .map(|i| (x[i], asc.flux[i]))
+            .collect();
+        if valid.len() < 2 {
+            return Err(SpectrumError::InsufficientChannels(
+                "FWHM requires at least two unmasked channels",
+            ));
+        }
+
+        let (peak_idx, &(_, peak_flux)) = valid
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+            .ok_or(SpectrumError::InsufficientChannels(
+                "FWHM requires at least two unmasked channels",
+            ))?;
+        if peak_flux <= 0.0 {
+            return Ok(None);
+        }
+        let half = 0.5 * peak_flux;
+
+        let left_x = if let Some(i0) = (0..peak_idx).rev().find(|&i| valid[i].1 < half) {
+            let (x0, f0) = valid[i0];
+            let (x1, f1) = valid[i0 + 1];
+            x0 + (half - f0) * (x1 - x0) / (f1 - f0)
+        } else {
+            valid[0].0
+        };
+
+        let right_x = if let Some(i1) = ((peak_idx + 1)..valid.len()).find(|&i| valid[i].1 < half) {
+            let (x0, f0) = valid[i1 - 1];
+            let (x1, f1) = valid[i1];
+            x0 + (half - f0) * (x1 - x0) / (f1 - f0)
+        } else {
+            valid[valid.len() - 1].0
+        };
+
+        Ok(Some((right_x - left_x).abs()))
+    }
+
+    fn select_window_indices(&self, windows: Option<&[(f64, f64)]>) -> Vec<usize> {
+        let x = self.spectral_axis.values();
+        (0..self.len())
+            .filter(|&i| {
+                if self.is_masked(i) {
+                    return false;
+                }
+                match windows {
+                    None => true,
+                    Some(ranges) => ranges.iter().any(|&(a, b)| {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        x[i] >= lo && x[i] <= hi
+                    }),
+                }
+            })
+            .collect()
+    }
+
     fn reversed(&self) -> Self {
         let n = self.len();
         let flux = RVector::from_shape_fn(n, |i| self.flux[n - 1 - i]);
@@ -1017,6 +1454,176 @@ impl Spectrum {
             mask,
         }
     }
+}
+
+/// Continuum baseline model fitted to unmasked (line-free) channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaselineModel {
+    /// Constant baseline equal to the median flux of the selected channels.
+    Median,
+    /// Linear continuum connecting the first and last selected unmasked channels.
+    LinearEndpoints,
+    /// Least-squares polynomial baseline of the given degree (`0` = mean, `1` = linear, etc.).
+    Polynomial(usize),
+}
+
+/// Scalar line measurement paired with an optional propagated $1\sigma$ uncertainty.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Measurement {
+    pub value: f64,
+    pub uncertainty: Option<f64>,
+}
+
+#[derive(Default)]
+struct CompensatedSum {
+    sum: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    fn add(&mut self, value: f64) {
+        let next = self.sum + value;
+        self.correction += if self.sum.abs() >= value.abs() {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    fn total(self) -> f64 {
+        self.sum + self.correction
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bounded channel index or spectrum length"
+)]
+const fn usize_to_f64(value: usize) -> f64 {
+    value as f64
+}
+
+fn median_in_place(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        values[mid - 1].midpoint(values[mid])
+    } else {
+        values[mid]
+    }
+}
+
+fn fit_polynomial_baseline(
+    spec: &Spectrum,
+    selected: &[usize],
+    degree: usize,
+) -> Result<RVector, SpectrumError> {
+    let x = spec.spectral_axis.values();
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    for &i in selected {
+        x_min = x_min.min(x[i]);
+        x_max = x_max.max(x[i]);
+    }
+    let center = x_min.midpoint(x_max);
+    let half_span = (0.5 * (x_max - x_min)).max(f64::EPSILON);
+
+    let m = degree + 1;
+    let use_weights = spec
+        .uncertainty
+        .as_ref()
+        .is_some_and(|u| selected.iter().all(|&i| u[i] > 0.0));
+
+    let mut ata = vec![0.0; m * m];
+    let mut aty = vec![0.0; m];
+    let mut powers = vec![1.0; m];
+
+    for &i in selected {
+        let u = (x[i] - center) / half_span;
+        powers[0] = 1.0;
+        for p in 1..m {
+            powers[p] = powers[p - 1] * u;
+        }
+        let w = if use_weights {
+            let s = spec.uncertainty.as_ref().map_or(1.0, |unc| unc[i]);
+            1.0 / (s * s)
+        } else {
+            1.0
+        };
+        let wy = w * spec.flux[i];
+        for r in 0..m {
+            aty[r] += powers[r] * wy;
+            for c in r..m {
+                ata[r * m + c] += w * powers[r] * powers[c];
+            }
+        }
+    }
+    for r in 0..m {
+        for c in 0..r {
+            ata[r * m + c] = ata[c * m + r];
+        }
+    }
+
+    let coeffs = solve_small_linear_system(&mut ata, &mut aty, m).ok_or(
+        SpectrumError::InsufficientChannels(
+            "singular normal matrix during polynomial baseline fit",
+        ),
+    )?;
+
+    Ok(x.mapv(|xi| {
+        let u = (xi - center) / half_span;
+        let mut acc = 0.0_f64;
+        for &c in coeffs.iter().rev() {
+            acc = acc.mul_add(u, c);
+        }
+        acc
+    }))
+}
+
+fn solve_small_linear_system(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>> {
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut pivot_abs = a[col * n + col].abs();
+        for row in (col + 1)..n {
+            let cand = a[row * n + col].abs();
+            if cand > pivot_abs {
+                pivot_abs = cand;
+                pivot_row = row;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs <= 1e-15 {
+            return None;
+        }
+        if pivot_row != col {
+            for k in col..n {
+                a.swap(col * n + k, pivot_row * n + k);
+            }
+            b.swap(col, pivot_row);
+        }
+
+        let pivot = a[col * n + col];
+        for row in (col + 1)..n {
+            let factor = a[row * n + col] / pivot;
+            if factor == 0.0 {
+                continue;
+            }
+            for k in (col + 1)..n {
+                a[row * n + k] -= factor * a[col * n + k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+
+    let mut x = vec![0.0; n];
+    for row in (0..n).rev() {
+        let mut rhs = b[row];
+        for k in (row + 1)..n {
+            rhs -= a[row * n + k] * x[k];
+        }
+        x[row] = rhs / a[row * n + row];
+    }
+    Some(x)
 }
 
 /// Handling of output bins that extend beyond the input spectral coverage during resampling.
@@ -1504,11 +2111,12 @@ fn convert_vector(
 mod tests {
     use planetes_ext::types::RVector;
 
+    use super::stitch_spectra;
     use super::{
-        DopplerConvention, ExtrapolationMode, FluxUnit, GaussianLsf, SpectralUnit, SpectrumError,
+        BaselineModel, DopplerConvention, ExtrapolationMode, FluxUnit, GaussianLsf, SpectralUnit,
+        SpectrumError,
     };
     use super::{SpectralAxis, SpectralCoord, Spectrum};
-    use super::stitch_spectra;
 
     #[test]
     fn matches_doppler_radio_optical_and_relativistic_benchmarks() {
@@ -1878,5 +2486,141 @@ mod tests {
         assert!(!gapped.is_masked(2));
         assert_eq!(gapped.flux()[0], 2.0);
         assert_eq!(gapped.flux()[2], 7.0);
+    }
+
+    #[test]
+    fn estimates_continuum_baselines_replaces_continuum_and_measures_noise() {
+        // Linear continuum (2.0 + 0.3 * v) plus a Gaussian emission line centered at v = 0.
+        let n = 101;
+        let v = RVector::linspace(-25.0, 25.0, n);
+        let true_cont = v.mapv(|x| 2.0 + 0.3 * x);
+        let line = v.mapv(|x| 5.0 * (-0.5 * (x / 1.5).powi(2)).exp());
+        let total = &true_cont + &line;
+
+        let axis = SpectralAxis::from_centers(v, SpectralUnit::KilometersPerSecond).unwrap();
+        let spec = Spectrum::new(axis, total, FluxUnit::Jy).unwrap();
+
+        let line_free = [(-25.0, -10.0), (10.0, 25.0)];
+        let poly_cont = spec
+            .estimate_continuum(BaselineModel::Polynomial(1), Some(&line_free))
+            .unwrap();
+        for (est, truth) in poly_cont.iter().zip(true_cont.iter()) {
+            assert!((est - truth).abs() < 1e-6);
+        }
+
+        let end_cont = spec
+            .estimate_continuum(BaselineModel::LinearEndpoints, None)
+            .unwrap();
+        for (est, truth) in end_cont.iter().zip(true_cont.iter()) {
+            assert!((est - truth).abs() < 1e-6);
+        }
+
+        // Subtracted spectrum has ~0 RMS in line-free windows.
+        let sub = spec
+            .subtract_continuum(BaselineModel::Polynomial(1), Some(&line_free))
+            .unwrap();
+        assert!(sub.estimate_rms(Some(&line_free)).unwrap() < 1e-6);
+        assert!(sub.estimate_mad_std(Some(&line_free)).unwrap() < 1e-6);
+
+        // replace_continuum: constant traced continuum 5.0 replaced by linear ramp [4.0, 12.0].
+        let a5 = SpectralAxis::from_centers(
+            RVector::from_vec(vec![-2.0, -1.0, 0.0, 1.0, 2.0]),
+            SpectralUnit::KilometersPerSecond,
+        )
+        .unwrap();
+        let s5 = Spectrum::new(
+            a5,
+            RVector::from_vec(vec![5.0, 6.0, 8.0, 6.0, 5.0]),
+            FluxUnit::Jy,
+        )
+        .unwrap();
+        let (rep, cont) = s5.replace_continuum(5.0, 4.0, 12.0);
+        assert_eq!(cont.as_slice().unwrap(), &[4.0, 6.0, 8.0, 10.0, 12.0]);
+        assert_eq!(rep.flux().as_slice().unwrap(), &[4.0, 7.0, 11.0, 11.0, 12.0]);
+
+        // Constant-amplitude alternating noise +/- 0.5 has exact RMS = 0.5 and MAD std ~ 0.7413.
+        let noise_flux = RVector::from_vec(vec![-0.5, 0.5, -0.5, 0.5, -0.5, 0.5]);
+        let noise_axis = SpectralAxis::from_centers(
+            RVector::linspace(0.0, 5.0, 6),
+            SpectralUnit::KilometersPerSecond,
+        )
+        .unwrap();
+        let noise_spec = Spectrum::new(noise_axis, noise_flux, FluxUnit::Jy).unwrap();
+        assert!((noise_spec.estimate_rms(None).unwrap() - 0.5).abs() < 1e-12);
+        assert!((noise_spec.estimate_mad_std(None).unwrap() - 0.5 * 1.482_602_218_505_602).abs() < 1e-12);
+    }
+
+    #[test]
+    fn measures_line_flux_centroid_width_fwhm_and_uncertainties() {
+        let n = 401;
+        let v = RVector::linspace(-20.0, 20.0, n);
+        let center = 2.3_f64;
+        let sigma = 1.8_f64;
+        let amp = 4.0_f64;
+        let flux = v.mapv(|x| amp * (-0.5 * ((x - center) / sigma).powi(2)).exp());
+        let unc = RVector::from_elem(n, 0.05);
+
+        let axis = SpectralAxis::from_centers(v, SpectralUnit::KilometersPerSecond).unwrap();
+        let spec = Spectrum::new(axis, flux, FluxUnit::Jy)
+            .unwrap()
+            .with_uncertainty(unc)
+            .unwrap();
+
+        let expected_area = amp * sigma * (2.0 * std::f64::consts::PI).sqrt();
+        let int_flux = spec.integrated_flux().unwrap();
+        assert!((int_flux.value - expected_area).abs() / expected_area < 1e-6);
+        let expected_area_unc = 0.05 * 0.1 * super::usize_to_f64(n).sqrt();
+        assert!((int_flux.uncertainty.unwrap() - expected_area_unc).abs() < 1e-12);
+
+        let trap = spec.integrated_flux_trapezoidal().unwrap();
+        assert!((trap.value - expected_area).abs() / expected_area < 1e-6);
+
+        let mu = spec.centroid().unwrap().unwrap();
+        assert!((mu.value - center).abs() < 1e-6);
+        let expected_mu_unc = {
+            let s2: f64 = spec
+                .spectral_axis()
+                .values()
+                .iter()
+                .map(|&xi| ((xi - mu.value) * 0.1 * 0.05).powi(2))
+                .sum();
+            s2.sqrt() / int_flux.value
+        };
+        assert!((mu.uncertainty.unwrap() - expected_mu_unc).abs() < 1e-12);
+
+        let width = spec.gaussian_sigma_width().unwrap().unwrap();
+        assert!((width.value - sigma).abs() < 1e-5);
+        let expected_w_unc = {
+            let s2: f64 = spec
+                .spectral_axis()
+                .values()
+                .iter()
+                .map(|&xi| (((xi - mu.value).powi(2) - width.value.powi(2)) * 0.1 * 0.05).powi(2))
+                .sum();
+            s2.sqrt() / (2.0 * width.value * int_flux.value)
+        };
+        assert!((width.uncertainty.unwrap() - expected_w_unc).abs() < 1e-12);
+
+        let g_fwhm = spec.gaussian_fwhm().unwrap().unwrap();
+        let expected_fwhm = sigma * crate::constants::SIGMA_TO_FWHM;
+        assert!((g_fwhm.value - expected_fwhm).abs() < 1e-4);
+
+        let direct_fwhm = spec.fwhm().unwrap().unwrap();
+        assert!((direct_fwhm - expected_fwhm).abs() < 5e-3);
+
+        // Zero net flux (equal emission + absorption) returns None for centroid and sigma width.
+        let z_axis = SpectralAxis::from_centers(
+            RVector::from_vec(vec![-2.0, -1.0, 1.0, 2.0]),
+            SpectralUnit::KilometersPerSecond,
+        )
+        .unwrap();
+        let z_spec = Spectrum::new(
+            z_axis,
+            RVector::from_vec(vec![1.0, 2.0, -2.0, -1.0]),
+            FluxUnit::Jy,
+        )
+        .unwrap();
+        assert_eq!(z_spec.centroid().unwrap(), None);
+        assert_eq!(z_spec.gaussian_sigma_width().unwrap(), None);
     }
 }
