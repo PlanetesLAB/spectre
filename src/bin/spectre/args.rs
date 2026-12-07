@@ -51,6 +51,54 @@ pub enum SourceCommand {
     Lamda(LamdaArgs),
     /// Query a LIDA ice spectrum or optical-constants export.
     Lida(LidaArgs),
+    /// Query Splatalogue by rest-frequency range and optional species or line-list filters.
+    Splatalogue(SplatalogueArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SplatalogueArgs {
+    /// Minimum rest frequency (in `--unit`, default GHz).
+    #[arg(long)]
+    pub min: f64,
+
+    /// Maximum rest frequency (in `--unit`, default GHz).
+    #[arg(long)]
+    pub max: f64,
+
+    /// Frequency unit for `--min` and `--max`.
+    #[arg(long, value_enum, default_value_t = SplatalogueUnit::Ghz)]
+    pub unit: SplatalogueUnit,
+
+    /// Filter by species formula, chemical name, or comma-separated Splatalogue species IDs.
+    #[arg(long)]
+    pub species: Option<String>,
+
+    /// Restrict to specific originating line lists (e.g. `cdms`, `jpl`, `lovas`, `slaim`).
+    #[arg(long, value_delimiter = ',')]
+    pub linelist: Vec<String>,
+
+    /// Exclude potential, probable, and atmospheric-only species.
+    #[arg(long = "known-only")]
+    pub known_only: bool,
+
+    /// Maximum number of lines to request.
+    #[arg(long, default_value_t = 250)]
+    pub limit: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SplatalogueUnit {
+    Ghz,
+    Mhz,
+}
+
+impl SplatalogueUnit {
+    pub const fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Ghz => "GHz",
+            Self::Mhz => "MHz",
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -227,7 +275,9 @@ mod tests {
 
     use super::Cli;
     use super::nonnegative_range;
-    use super::{CatFrequencyUnit, Command, LidaQuantity, OutputFormat, SourceCommand};
+    use super::{
+        CatFrequencyUnit, Command, LidaQuantity, OutputFormat, SourceCommand, SplatalogueUnit,
+    };
 
     #[test]
     fn parses_lida_query_with_format_and_bounds() {
@@ -357,6 +407,40 @@ mod tests {
         assert_eq!(hitran.isotopologue, Some(1));
         assert_eq!(hitran.min_intensity, Some(1e-22));
         assert_eq!(hitran.save.as_deref(), Some(Path::new("co.par")));
+    }
+
+    #[test]
+    fn parses_splatalogue_query_with_species_and_linelists() {
+        let cli = Cli::try_parse_from([
+            "spectre",
+            "query",
+            "splatalogue",
+            "--min",
+            "115.2",
+            "--max",
+            "115.3",
+            "--unit",
+            "ghz",
+            "--species",
+            "CO",
+            "--linelist",
+            "cdms,jpl",
+            "--known-only",
+            "--limit",
+            "50",
+        ])
+        .unwrap();
+        let Command::Query(query) = cli.command;
+        let SourceCommand::Splatalogue(splat) = query.source else {
+            panic!("expected Splatalogue subcommand");
+        };
+        assert_eq!(splat.min, 115.2);
+        assert_eq!(splat.max, 115.3);
+        assert_eq!(splat.unit, SplatalogueUnit::Ghz);
+        assert_eq!(splat.species.as_deref(), Some("CO"));
+        assert_eq!(splat.linelist, vec!["cdms", "jpl"]);
+        assert!(splat.known_only);
+        assert_eq!(splat.limit, 50);
     }
 
     #[test]

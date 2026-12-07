@@ -9,13 +9,15 @@ clap = { version = "4.6.10", features = ["derive"], optional = true }
 codata = "0.2.2"
 planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.13.0" }
 reqwest = { version = "0.13.5", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt"], optional = true }
 url = { version = "2.5.9", optional = true }
 
 [features]
 # The spectre binary and its network query dependencies.
-cli = ["dep:clap", "dep:reqwest", "dep:tokio", "dep:url"]
+cli = ["dep:clap", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio", "dep:url"]
 
 [[bin]]
 name = "spectre"

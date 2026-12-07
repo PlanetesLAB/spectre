@@ -7,6 +7,7 @@ mod hitran;
 mod http;
 mod lamda;
 mod lida;
+mod splatalogue;
 mod suggest;
 
 use std::error::Error;
@@ -51,6 +52,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             SourceCommand::Jpl(args) => cat::run_jpl(&args, format, &mut output)?,
             SourceCommand::Lamda(args) => lamda::run(&args, format, &mut output)?,
             SourceCommand::Lida(args) => lida::run(&args, format, &mut output)?,
+            SourceCommand::Splatalogue(args) => splatalogue::run(&args, format, &mut output)?,
         },
     }
     output.flush()?;

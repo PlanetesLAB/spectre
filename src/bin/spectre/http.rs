@@ -73,6 +73,25 @@ impl HttpClient {
         })
     }
 
+    pub fn post_json_bytes(&self, url: &Url, body: Vec<u8>) -> Result<Vec<u8>, HttpError> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .post(url.clone())
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(HttpError::Status {
+                    url: url.clone(),
+                    status: response.status(),
+                });
+            }
+            Ok(response.bytes().await?.to_vec())
+        })
+    }
+
     /// Reads a response body while accepting the exact 1-byte-per-line EOF
     /// deficit produced when a server reports a CRLF Content-Length for an LF body.
     pub fn get_bytes_allowing_lf_deficit(&self, url: &Url) -> Result<Vec<u8>, HttpError> {
