@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::ffi::OsString;
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -44,6 +45,8 @@ pub enum SourceCommand {
     Cdms(CdmsArgs),
     /// Query a JPL `.cat` catalog by species tag or local file.
     Jpl(JplArgs),
+    /// Query a LAMDA molecular data file by dataset name or local path.
+    Lamda(LamdaArgs),
     /// Query a LIDA ice spectrum or optical-constants export.
     Lida(LidaArgs),
 }
@@ -100,6 +103,29 @@ impl CatFrequencyUnit {
             Self::CmInv => FrequencyUnit::WavenumberCmInv,
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub struct LamdaArgs {
+    /// LAMDA dataset name (e.g. `co`, `13co`, `hco+`, `co.dat`), local path, or direct HTTPS URL.
+    /// Existing local files take precedence; use `./NAME` to require a local file.
+    pub source: OsString,
+
+    /// Minimum rest frequency in GHz (for radiative transitions).
+    #[arg(long)]
+    pub min: Option<f64>,
+
+    /// Maximum rest frequency in GHz (for radiative transitions).
+    #[arg(long)]
+    pub max: Option<f64>,
+
+    /// List collision partners instead of radiative transitions.
+    #[arg(long)]
+    pub partners: bool,
+
+    /// Save the downloaded LAMDA datafile to this path.
+    #[arg(long)]
+    pub save: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -161,6 +187,8 @@ pub fn nonnegative_range(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use clap::Parser;
 
     use super::Cli;
@@ -234,6 +262,33 @@ mod tests {
         assert_eq!(cdms.source, "28503");
         assert_eq!(cdms.unit, CatFrequencyUnit::CmInv);
         assert!(cdms.audit);
+    }
+
+    #[test]
+    fn parses_lamda_query_with_partners_and_save() {
+        let cli = Cli::try_parse_from([
+            "spectre",
+            "query",
+            "lamda",
+            "co",
+            "--min",
+            "100",
+            "--max",
+            "350",
+            "--partners",
+            "--save",
+            "co.dat",
+        ])
+        .unwrap();
+        let Command::Query(query) = cli.command;
+        let SourceCommand::Lamda(lamda) = query.source else {
+            panic!("expected LAMDA subcommand");
+        };
+        assert_eq!(lamda.source, "co");
+        assert_eq!(lamda.min, Some(100.0));
+        assert_eq!(lamda.max, Some(350.0));
+        assert!(lamda.partners);
+        assert_eq!(lamda.save.as_deref(), Some(Path::new("co.dat")));
     }
 
     #[test]
