@@ -38,6 +38,7 @@ pub fn run(args: &LidaArgs, format: OutputFormat, writer: &mut impl Write) -> Re
 
     let table = Table {
         source: format!("LIDA ({provenance})"),
+        note: None,
         columns: vec![
             Column {
                 label: "wavenumber (cm^-1)",

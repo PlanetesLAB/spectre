@@ -19,6 +19,7 @@ use crate::args::{CdmsArgs, JplArgs};
 use crate::args::OutputFormat;
 use crate::format::{Column, Table};
 use crate::http::HttpClient;
+use crate::suggest::{closest_matches, format_did_you_mean};
 
 const JPL_BASE: &str = "https://spec.jpl.nasa.gov/ftp/pub/catalog/";
 const CDMS_BASES: [&str; 2] = [
@@ -45,8 +46,15 @@ pub fn run_jpl(
             (lines, provenance)
         }
         CatSource::Tag(tag) => {
+            let client = HttpClient::new()?;
             let url = jpl_tag_url(&tag)?;
-            let bytes = HttpClient::new()?.get_bytes(&url)?;
+            let bytes = match client.get_bytes(&url) {
+                Ok(bytes) => bytes,
+                Err(error) if error.is_missing_resource() => {
+                    return Err(suggest_jpl_tag(&client, &tag, &error.to_string()).into());
+                }
+                Err(error) => return Err(error.into()),
+            };
             let lines =
                 jpl::read(bytes.as_slice()).map_err(|error| format!("{url}: {error}"))?;
             (lines, format!("JPL (tag {tag}, {url})"))
@@ -154,13 +162,97 @@ fn cdms_tag_urls(tag: &str, unit: FrequencyUnit) -> Result<Vec<Url>, Box<dyn Err
 fn download_cdms(tag: &str, unit: FrequencyUnit) -> Result<(Url, Vec<u8>), Box<dyn Error>> {
     let client = HttpClient::new()?;
     let mut errors = Vec::new();
+    let mut saw_not_found = false;
     for url in cdms_tag_urls(tag, unit)? {
         match client.get_bytes(&url) {
             Ok(bytes) => return Ok((url, bytes)),
-            Err(error) => errors.push(error.to_string()),
+            Err(error) => {
+                saw_not_found |= error.is_not_found();
+                errors.push(error.to_string());
+            }
         }
     }
-    Err(errors.join("; ").into())
+    let message = errors.join("; ");
+    if saw_not_found {
+        return Err(suggest_cdms_tag(&client, tag, &message).into());
+    }
+    Err(message.into())
+}
+
+fn suggest_jpl_tag(client: &HttpClient, tag: &str, base_error: &str) -> String {
+    let Ok(index_url) = Url::parse(&format!("{JPL_BASE}catdir.cat")) else {
+        return base_error.to_owned();
+    };
+    let Ok(bytes) = client.get_bytes(&index_url) else {
+        return base_error.to_owned();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let entries = parse_jpl_catdir(&text);
+    let matches = closest_matches(tag, entries.iter().map(|(id, _)| id.as_str()), 5);
+    let labeled: Vec<String> = matches
+        .into_iter()
+        .filter_map(|id| {
+            entries
+                .iter()
+                .find(|(entry_id, _)| entry_id == id)
+                .map(|(entry_id, name)| format!("{entry_id} ({name})"))
+        })
+        .collect();
+    let refs: Vec<&str> = labeled.iter().map(String::as_str).collect();
+    match format_did_you_mean(&refs) {
+        Some(hint) => format!("{base_error} ({hint})"),
+        None => base_error.to_owned(),
+    }
+}
+
+fn parse_jpl_catdir(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let raw_tag = line.get(..6)?.trim();
+            let tag = normalize_tag(raw_tag)?;
+            let name = line.get(6..20).unwrap_or_default().trim().to_owned();
+            Some((tag, name))
+        })
+        .collect()
+}
+
+fn suggest_cdms_tag(client: &HttpClient, tag: &str, base_error: &str) -> String {
+    for base in CDMS_BASES {
+        let Ok(url) = Url::parse(base) else {
+            continue;
+        };
+        let Ok(bytes) = client.get_bytes(&url) else {
+            continue;
+        };
+        let html = String::from_utf8_lossy(&bytes);
+        let tags = extract_cdms_tags(&html);
+        let matches = closest_matches(tag, tags.iter().map(String::as_str), 5);
+        if let Some(hint) = format_did_you_mean(&matches) {
+            return format!("{base_error} ({hint})");
+        }
+    }
+    base_error.to_owned()
+}
+
+fn extract_cdms_tags(html: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(".cat") {
+        if pos >= 7 {
+            let prefix = &rest[pos - 7..pos];
+            let mut chars = prefix.chars();
+            if matches!(chars.next(), Some('c' | 'w')) {
+                let digits = chars.as_str();
+                if digits.len() == 6 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    tags.push(digits.to_owned());
+                }
+            }
+        }
+        rest = &rest[pos + 4..];
+    }
+    tags.sort_unstable();
+    tags.dedup();
+    tags
 }
 
 fn build_table(
@@ -265,6 +357,7 @@ fn build_table(
 
     Table {
         source,
+        note: None,
         columns,
         rows,
     }
@@ -285,7 +378,10 @@ mod tests {
     use crate::args::{CatFrequencyUnit, OutputFormat};
 
     use super::CatSource;
-    use super::{cdms_tag_urls, jpl_tag_url, normalize_tag, resolve_source, run_cdms_with_stderr, run_jpl};
+    use super::{
+        cdms_tag_urls, extract_cdms_tags, jpl_tag_url, normalize_tag, parse_jpl_catdir,
+        resolve_source, run_cdms_with_stderr, run_jpl,
+    };
 
     fn temp_path(name: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -386,5 +482,23 @@ mod tests {
 
         let err_text = String::from_utf8(stderr).unwrap();
         assert!(err_text.contains("line 2: invalid FREQ field"));
+    }
+
+    #[test]
+    fn parses_jpl_catdir_and_cdms_index_tags_for_suggestions() {
+        let catdir = " 28001 CO             91 1.5861\n 18003 H2O          2469 2.2528\n";
+        assert_eq!(
+            parse_jpl_catdir(catdir),
+            vec![
+                ("028001".to_owned(), "CO".to_owned()),
+                ("018003".to_owned(), "H2O".to_owned()),
+            ]
+        );
+
+        let html = r#"<a href="c028503.cat">CO</a> <a href="w028503.cat">CO</a> <a href="c028528.cat">H2NC</a>"#;
+        assert_eq!(
+            extract_cdms_tags(html),
+            vec!["028503".to_owned(), "028528".to_owned()]
+        );
     }
 }

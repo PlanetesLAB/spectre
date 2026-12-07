@@ -12,6 +12,7 @@ pub struct Column {
 
 pub struct Table {
     pub source: String,
+    pub note: Option<String>,
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<String>>,
 }
@@ -25,6 +26,9 @@ impl Table {
     }
 
     fn write_tsv(&self, writer: &mut impl Write) -> io::Result<()> {
+        if let Some(note) = &self.note {
+            writeln!(writer, "# note: {note}")?;
+        }
         writeln!(writer, "# source: {}", self.source)?;
         for (index, column) in self.columns.iter().enumerate() {
             if index > 0 {
@@ -57,6 +61,9 @@ impl Table {
             }
         }
 
+        if let Some(note) = &self.note {
+            writeln!(writer, "Note: {note}")?;
+        }
         writeln!(writer, "Source: {}", self.source)?;
         for (index, (column, &width)) in self.columns.iter().zip(&widths).enumerate() {
             if index > 0 {
@@ -108,6 +115,7 @@ mod tests {
     fn sample_table() -> Table {
         Table {
             source: "LIDA (11_15.0K.txt)".to_owned(),
+            note: None,
             columns: vec![
                 Column {
                     label: "wavenumber (cm^-1)",
@@ -157,6 +165,28 @@ mod tests {
                 "               400       0.012\n",
                 "            1200.5         0.5\n",
             )
+        );
+    }
+
+    #[test]
+    fn writes_optional_resolution_note_in_table_and_tsv() {
+        let mut table = sample_table();
+        table.note = Some("resolved \"CO\" to \"co.dat\"".to_owned());
+
+        let mut aligned = Vec::new();
+        table.write(OutputFormat::Table, &mut aligned).unwrap();
+        assert!(
+            String::from_utf8(aligned)
+                .unwrap()
+                .starts_with("Note: resolved \"CO\" to \"co.dat\"\nSource: ")
+        );
+
+        let mut tsv = Vec::new();
+        table.write(OutputFormat::Tsv, &mut tsv).unwrap();
+        assert!(
+            String::from_utf8(tsv)
+                .unwrap()
+                .starts_with("# note: resolved \"CO\" to \"co.dat\"\n# source: ")
         );
     }
 }

@@ -6,6 +6,7 @@ mod format;
 mod http;
 mod lamda;
 mod lida;
+mod suggest;
 
 use std::error::Error;
 use std::io;

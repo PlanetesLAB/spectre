@@ -14,14 +14,23 @@ use crate::args::LamdaArgs;
 use crate::args::OutputFormat;
 use crate::format::{Column, Table};
 use crate::http::HttpClient;
+use crate::suggest::{closest_matches, format_did_you_mean};
 
 const LAMDA_HOST: &str = "home.strw.leidenuniv.nl";
+const LAMDA_INDEX_URL: &str = "https://home.strw.leidenuniv.nl/~moldata/";
 const LAMDA_PREFIX: &str = "/~moldata/datafiles/";
 
 #[derive(Debug, PartialEq, Eq)]
 enum LamdaSource {
     Local(PathBuf),
-    Remote(String),
+    Dataset { input: String, stem: String },
+    Url(String),
+}
+
+struct LoadedLamda {
+    molecule: LAMDAData,
+    provenance: String,
+    note: Option<String>,
 }
 
 pub fn run(
@@ -30,9 +39,9 @@ pub fn run(
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let range = nonnegative_range(args.min, args.max, "frequency")?;
-    let (molecule, provenance) = load_source(&args.source, args.save.as_deref())?;
+    let loaded = load_source(&args.source, args.save.as_deref())?;
 
-    let mut partner_names: Vec<&str> = molecule.collsets.keys().map(String::as_str).collect();
+    let mut partner_names: Vec<&str> = loaded.molecule.collsets.keys().map(String::as_str).collect();
     partner_names.sort_unstable();
     let partner_summary = if partner_names.is_empty() {
         "none".to_owned()
@@ -40,14 +49,14 @@ pub fn run(
         partner_names.join(", ")
     };
     let source = format!(
-        "LAMDA ({}, {provenance}; partners: {partner_summary})",
-        molecule.name
+        "LAMDA ({}, {}; partners: {partner_summary})",
+        loaded.molecule.name, loaded.provenance
     );
 
     let table = if args.partners {
-        build_partners_table(source, &molecule, &partner_names)
+        build_partners_table(source, loaded.note, &loaded.molecule, &partner_names)
     } else {
-        build_transitions_table(source, &molecule, &range)
+        build_transitions_table(source, loaded.note, &loaded.molecule, &range)
     };
     table.write(format, writer)?;
     Ok(())
@@ -56,45 +65,78 @@ pub fn run(
 fn resolve_source(source: &OsStr) -> Result<LamdaSource, Box<dyn Error>> {
     if let Some(text) = source.to_str() {
         if text.starts_with("https://") || text.starts_with("http://") {
-            return Ok(LamdaSource::Remote(text.to_owned()));
+            return Ok(LamdaSource::Url(text.to_owned()));
         }
-        if let Some(url) = lamda_dataset_url(text)
+        if let Some(stem) = parse_dataset_stem(text)
             && !Path::new(source).try_exists()?
         {
-            return Ok(LamdaSource::Remote(url));
+            return Ok(LamdaSource::Dataset {
+                input: text.to_owned(),
+                stem: stem.to_owned(),
+            });
         }
     }
     Ok(LamdaSource::Local(PathBuf::from(source)))
 }
 
-fn load_source(
-    source: &OsStr,
-    save_path: Option<&Path>,
-) -> Result<(LAMDAData, String), Box<dyn Error>> {
+struct DownloadedDataset {
+    molecule: LAMDAData,
+    bytes: Vec<u8>,
+    url: String,
+    stem: String,
+}
+
+fn load_source(source: &OsStr, save_path: Option<&Path>) -> Result<LoadedLamda, Box<dyn Error>> {
     match resolve_source(source)? {
-        LamdaSource::Remote(url) => {
-            let (molecule, bytes) = download_lamda(&url)?;
+        LamdaSource::Dataset { input, stem } => {
+            let downloaded = download_dataset(&stem)?;
+            if let Some(path) = save_path {
+                fs::write(path, &downloaded.bytes)?;
+            }
+            let note = (downloaded.stem != stem)
+                .then(|| format!("resolved \"{input}\" to \"{}.dat\"", downloaded.stem));
+            Ok(LoadedLamda {
+                molecule: downloaded.molecule,
+                provenance: downloaded.url,
+                note,
+            })
+        }
+        LamdaSource::Url(url) => {
+            let (molecule, bytes) = download_lamda_url(&url)?;
             if let Some(path) = save_path {
                 fs::write(path, &bytes)?;
             }
-            Ok((molecule, url))
+            Ok(LoadedLamda {
+                molecule,
+                provenance: url,
+                note: None,
+            })
         }
         LamdaSource::Local(path) => {
             if save_path.is_some() {
-                return Err("--save is only supported when downloading a remote LAMDA dataset".into());
+                return Err(
+                    "--save is only supported when downloading a remote LAMDA dataset".into(),
+                );
             }
             let provenance = path.display().to_string();
             let molecule = LAMDAData::from_path(&path)?;
-            Ok((molecule, provenance))
+            Ok(LoadedLamda {
+                molecule,
+                provenance,
+                note: None,
+            })
         }
     }
 }
 
-fn lamda_dataset_url(input: &str) -> Option<String> {
+fn parse_dataset_stem(input: &str) -> Option<&str> {
     if input.is_empty() || input.starts_with('.') || input.contains("..") {
         return None;
     }
-    let stem = input.strip_suffix(".dat").unwrap_or(input);
+    let stem = input
+        .strip_suffix(".dat")
+        .or_else(|| input.strip_suffix(".DAT"))
+        .unwrap_or(input);
     if stem.is_empty()
         || !stem
             .bytes()
@@ -102,10 +144,161 @@ fn lamda_dataset_url(input: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!("https://{LAMDA_HOST}{LAMDA_PREFIX}{stem}.dat"))
+    Some(stem)
 }
 
-fn download_lamda(source: &str) -> Result<(LAMDAData, Vec<u8>), Box<dyn Error>> {
+fn dataset_url(stem: &str) -> Result<Url, Box<dyn Error>> {
+    Ok(Url::parse(&format!(
+        "https://{LAMDA_HOST}{LAMDA_PREFIX}{stem}.dat"
+    ))?)
+}
+
+fn download_dataset(stem: &str) -> Result<DownloadedDataset, Box<dyn Error>> {
+    let client = HttpClient::new()?;
+    let lower = stem.to_ascii_lowercase();
+    let mut candidates = vec![lower.clone()];
+    if lower != stem {
+        candidates.push(stem.to_owned());
+    }
+
+    let mut last_not_found = None;
+    for candidate in candidates {
+        let url = dataset_url(&candidate)?;
+        match client.get_bytes(&url) {
+            Ok(bytes) => {
+                let molecule = LAMDAData::from_reader(bytes.as_slice())
+                    .map_err(|error| format!("{url}: {error}"))?;
+                return Ok(DownloadedDataset {
+                    molecule,
+                    bytes,
+                    url: url.to_string(),
+                    stem: candidate,
+                });
+            }
+            Err(error) if error.is_not_found() => {
+                last_not_found = Some(error);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    if let Ok(index_url) = Url::parse(LAMDA_INDEX_URL)
+        && let Ok(index_bytes) = client.get_bytes(&index_url)
+    {
+        let html = String::from_utf8_lossy(&index_bytes);
+        let mut datasets = extract_lamda_datasets(&html);
+        let species_pages = extract_lamda_species_pages(&html);
+
+        let base_species = stem.split_once('@').map_or(stem, |(prefix, _)| prefix);
+        if let Some(page) = species_pages
+            .iter()
+            .find(|page| page.eq_ignore_ascii_case(base_species))
+            && let Ok(page_url) = Url::parse(&format!("{LAMDA_INDEX_URL}{page}.html"))
+            && let Ok(page_bytes) = client.get_bytes(&page_url)
+        {
+            let page_html = String::from_utf8_lossy(&page_bytes);
+            datasets.extend(extract_lamda_datasets(&page_html));
+            datasets.sort_unstable();
+            datasets.dedup();
+        }
+
+        if let Some(exact) = datasets
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(stem))
+        {
+            let url = dataset_url(exact)?;
+            let bytes = client.get_bytes(&url)?;
+            let molecule = LAMDAData::from_reader(bytes.as_slice())
+                .map_err(|error| format!("{url}: {error}"))?;
+            return Ok(DownloadedDataset {
+                molecule,
+                bytes,
+                url: url.to_string(),
+                stem: exact.clone(),
+            });
+        }
+
+        let mut suggestion_pool: Vec<String> = datasets;
+        for page in &species_pages {
+            let lower_page = page.to_ascii_lowercase();
+            if !suggestion_pool
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&lower_page))
+            {
+                suggestion_pool.push(lower_page);
+            }
+        }
+        let matches = closest_matches(stem, suggestion_pool.iter().map(String::as_str), 5);
+        if let Some(hint) = format_did_you_mean(&matches) {
+            let base = last_not_found.map_or_else(
+                || format!("LAMDA dataset \"{stem}\" not found"),
+                |error| error.to_string(),
+            );
+            return Err(format!("{base} ({hint})").into());
+        }
+    }
+
+    Err(last_not_found
+        .map_or_else(
+            || format!("LAMDA dataset \"{stem}\" not found"),
+            |error| error.to_string(),
+        )
+        .into())
+}
+
+fn extract_lamda_species_pages(html: &str) -> Vec<String> {
+    const NON_SPECIES: [&str; 4] = ["index", "radex", "molformat", "fredrik"];
+    let mut pages = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("href=") {
+        let after = &rest[pos + "href=".len()..];
+        let Some(quote) = after.chars().next().filter(|&ch| ch == '"' || ch == '\'') else {
+            rest = after;
+            continue;
+        };
+        let after_quote = &after[1..];
+        let Some(end) = after_quote.find(quote) else {
+            break;
+        };
+        let href = &after_quote[..end];
+        if let Some(name) = href.strip_suffix(".html")
+            && !name.contains('/')
+            && !name.contains(':')
+            && !NON_SPECIES.iter().any(|skip| skip.eq_ignore_ascii_case(name))
+            && parse_dataset_stem(name).is_some()
+        {
+            pages.push(name.to_owned());
+        }
+        rest = &after_quote[end + 1..];
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
+fn extract_lamda_datasets(html: &str) -> Vec<String> {
+    let mut datasets = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("datafiles/") {
+        let after = &rest[pos + "datafiles/".len()..];
+        if let Some(end) = after.find(['"', '\'', '<', '>', ' ']) {
+            let candidate = &after[..end];
+            if let Some(stem) = candidate.strip_suffix(".dat")
+                && parse_dataset_stem(stem).is_some()
+            {
+                datasets.push(stem.to_owned());
+            }
+            rest = &after[end..];
+        } else {
+            break;
+        }
+    }
+    datasets.sort_unstable();
+    datasets.dedup();
+    datasets
+}
+
+fn download_lamda_url(source: &str) -> Result<(LAMDAData, Vec<u8>), Box<dyn Error>> {
     let url = Url::parse(source)?;
     let extension = url.path().rsplit_once('.').map(|(_, extension)| extension);
     if url.scheme() != "https"
@@ -126,6 +319,7 @@ fn download_lamda(source: &str) -> Result<(LAMDAData, Vec<u8>), Box<dyn Error>> 
 
 fn build_transitions_table(
     source: String,
+    note: Option<String>,
     molecule: &LAMDAData,
     range_ghz: &RangeInclusive<f64>,
 ) -> Table {
@@ -210,12 +404,18 @@ fn build_transitions_table(
 
     Table {
         source,
+        note,
         columns,
         rows,
     }
 }
 
-fn build_partners_table(source: String, molecule: &LAMDAData, partner_names: &[&str]) -> Table {
+fn build_partners_table(
+    source: String,
+    note: Option<String>,
+    molecule: &LAMDAData,
+    partner_names: &[&str],
+) -> Table {
     let columns = vec![
         Column {
             label: "partner",
@@ -272,6 +472,7 @@ fn build_partners_table(source: String, molecule: &LAMDAData, partner_names: &[&
 
     Table {
         source,
+        note,
         columns,
         rows,
     }
@@ -288,7 +489,9 @@ mod tests {
     use crate::args::LamdaArgs;
     use crate::args::OutputFormat;
 
-    use super::{lamda_dataset_url, run};
+    use super::{
+        dataset_url, extract_lamda_datasets, extract_lamda_species_pages, parse_dataset_stem, run,
+    };
 
     const SAMPLE_LAMDA: &str = "\
 !MOLECULE
@@ -332,19 +535,36 @@ CO
     fn resolves_lamda_dataset_names_and_keeps_paths_local() {
         for (input, expected) in [
             ("co", "https://home.strw.leidenuniv.nl/~moldata/datafiles/co.dat"),
+            ("CO", "https://home.strw.leidenuniv.nl/~moldata/datafiles/co.dat"),
             ("13co.dat", "https://home.strw.leidenuniv.nl/~moldata/datafiles/13co.dat"),
-            ("hco+", "https://home.strw.leidenuniv.nl/~moldata/datafiles/hco+.dat"),
+            ("HCO+.DAT", "https://home.strw.leidenuniv.nl/~moldata/datafiles/hco+.dat"),
             (
                 "o-h2o@daniel",
                 "https://home.strw.leidenuniv.nl/~moldata/datafiles/o-h2o@daniel.dat",
             ),
         ] {
-            assert_eq!(lamda_dataset_url(input).as_deref(), Some(expected));
+            let stem = parse_dataset_stem(input).unwrap();
+            assert_eq!(dataset_url(&stem.to_ascii_lowercase()).unwrap().as_str(), expected);
         }
 
         for local in ["./co.dat", "data/co.dat", "../co.dat", "molecule.inp", ""] {
-            assert_eq!(lamda_dataset_url(local), None);
+            assert_eq!(parse_dataset_stem(local), None);
         }
+    }
+
+    #[test]
+    fn extracts_dataset_stems_from_lamda_index_html() {
+        let html = r#"
+            <a href="CO.html">CO</a>
+            <a href="SO2.html">SO2</a>
+            <a href="radex.html">RADEX</a>
+            <a href="datafiles/co.dat">CO</a>
+            <a href="datafiles/so2@highT.dat">SO2</a>
+            <a href="datafiles/co.dat">duplicate</a>
+            <a href="datafiles/readme.txt">ignored</a>
+        "#;
+        assert_eq!(extract_lamda_datasets(html), vec!["co", "so2@highT"]);
+        assert_eq!(extract_lamda_species_pages(html), vec!["CO", "SO2"]);
     }
 
     #[test]
