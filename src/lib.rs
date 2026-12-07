@@ -8,5 +8,6 @@
 
 pub mod beam;
 pub mod constants;
+pub mod cube;
 pub mod database;
 pub mod spectrum;
