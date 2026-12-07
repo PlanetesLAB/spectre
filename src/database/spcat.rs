@@ -214,7 +214,7 @@ fn parse_float(
 
 fn parse_degeneracy(value: &str, line: usize) -> Result<Option<u16>, CatalogError> {
     match value.as_bytes() {
-        b"***" => Ok(None),
+        b"***" | [b'*', b'0'..=b'9', b'0'..=b'9'] => Ok(None),
         [letter @ b'A'..=b'Z', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] => {
             let hundreds = u16::from(letter - b'A') + 10;
             Ok(Some(
@@ -303,6 +303,31 @@ mod tests {
         let overflow = row.replace("A00", "***");
         let lines = cdms::read(overflow.as_bytes(), FrequencyUnit::WavenumberCmInv).unwrap();
         assert_eq!(lines[0].upper_degeneracy, None);
+    }
+
+    #[test]
+    fn treats_jpl_asterisk_digit_degeneracy_overflow_as_none() {
+        // Lines 460 and 468 of JPL c084001.cat (CH2Cl2): Z91 = 3591, *33 overflows >= 3600.
+        let catalog = concat!(
+            "    5640.6101  0.0142 -9.5511 3  837.7610Z91  840012305831073 385  84 976 386   \n",
+            "    5640.7495  0.0142 -9.5459 3  837.7613*33  840012305831073 386  84 976 387   \n",
+        );
+        let lines = jpl::read(catalog.as_bytes()).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].upper_degeneracy, Some(3_591));
+        assert_eq!(lines[1].upper_degeneracy, None);
+        assert_eq!(lines[1].species_tag(), 84_001);
+
+        let invalid = catalog.replace("*33", "*ab");
+        let error = jpl::read(invalid.as_bytes()).unwrap_err();
+        assert!(matches!(
+            error,
+            CatalogError::Field {
+                line: 2,
+                field: "GUP",
+                ..
+            }
+        ));
     }
 
     #[test]
