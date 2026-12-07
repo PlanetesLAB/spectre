@@ -1,6 +1,7 @@
 //! Command-line queries for spectroscopic data.
 
 mod args;
+mod cat;
 mod format;
 mod http;
 mod lida;
@@ -42,6 +43,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut output = BufWriter::new(io::stdout().lock());
     match cli.command {
         Command::Query(QueryArgs { format, source }) => match source {
+            SourceCommand::Cdms(args) => cat::run_cdms(&args, format, &mut output)?,
+            SourceCommand::Jpl(args) => cat::run_jpl(&args, format, &mut output)?,
             SourceCommand::Lida(args) => lida::run(&args, format, &mut output)?,
         },
     }

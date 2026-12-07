@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use spectre::database::cdms::FrequencyUnit;
 use spectre::database::lida::Quantity;
 
 #[derive(Debug, Parser)]
@@ -39,8 +40,66 @@ pub enum OutputFormat {
 
 #[derive(Debug, Subcommand)]
 pub enum SourceCommand {
+    /// Query a CDMS `.cat` catalog by species tag or local file.
+    Cdms(CdmsArgs),
+    /// Query a JPL `.cat` catalog by species tag or local file.
+    Jpl(JplArgs),
     /// Query a LIDA ice spectrum or optical-constants export.
     Lida(LidaArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct JplArgs {
+    /// JPL species tag (up to 6 digits, e.g. `28001`) or local `.cat` file path.
+    /// Existing local files take precedence; use `./TAG` to require a local file.
+    pub source: OsString,
+
+    /// Minimum rest frequency in MHz.
+    #[arg(long)]
+    pub min: Option<f64>,
+
+    /// Maximum rest frequency in MHz.
+    #[arg(long)]
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Args)]
+pub struct CdmsArgs {
+    /// CDMS species tag (up to 6 digits, e.g. `28503`) or local `.cat` file path.
+    /// Existing local files take precedence; use `./TAG` to require a local file.
+    pub source: OsString,
+
+    /// Frequency unit of the CDMS catalog (`mhz` for `c*.cat`, `cm-1` for `w*.cat`).
+    #[arg(long, value_enum, default_value_t = CatFrequencyUnit::Mhz)]
+    pub unit: CatFrequencyUnit,
+
+    /// Minimum rest frequency in MHz.
+    #[arg(long)]
+    pub min: Option<f64>,
+
+    /// Maximum rest frequency in MHz.
+    #[arg(long)]
+    pub max: Option<f64>,
+
+    /// Recover valid records from malformed catalogs and report rejected rows on stderr.
+    #[arg(long)]
+    pub audit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CatFrequencyUnit {
+    Mhz,
+    #[value(name = "cm-1")]
+    CmInv,
+}
+
+impl CatFrequencyUnit {
+    pub const fn as_frequency_unit(self) -> FrequencyUnit {
+        match self {
+            Self::Mhz => FrequencyUnit::Megahertz,
+            Self::CmInv => FrequencyUnit::WavenumberCmInv,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -106,7 +165,7 @@ mod tests {
 
     use super::Cli;
     use super::nonnegative_range;
-    use super::{Command, LidaQuantity, OutputFormat, SourceCommand};
+    use super::{CatFrequencyUnit, Command, LidaQuantity, OutputFormat, SourceCommand};
 
     #[test]
     fn parses_lida_query_with_format_and_bounds() {
@@ -127,11 +186,54 @@ mod tests {
 
         let Command::Query(query) = cli.command;
         assert_eq!(query.format, OutputFormat::Tsv);
-        let SourceCommand::Lida(args) = query.source;
+        let SourceCommand::Lida(args) = query.source else {
+            panic!("expected LIDA subcommand");
+        };
         assert_eq!(args.quantity, LidaQuantity::Absorbance);
         assert_eq!(args.source, "11_15.0K.txt");
         assert_eq!(args.min, Some(1000.0));
         assert_eq!(args.max, Some(2000.0));
+    }
+
+    #[test]
+    fn parses_cdms_and_jpl_queries() {
+        let cli = Cli::try_parse_from([
+            "spectre",
+            "query",
+            "jpl",
+            "28001",
+            "--min",
+            "115000",
+            "--max",
+            "116000",
+        ])
+        .unwrap();
+        let Command::Query(query) = cli.command;
+        assert_eq!(query.format, OutputFormat::Table);
+        let SourceCommand::Jpl(jpl) = query.source else {
+            panic!("expected JPL subcommand");
+        };
+        assert_eq!(jpl.source, "28001");
+        assert_eq!(jpl.min, Some(115_000.0));
+        assert_eq!(jpl.max, Some(116_000.0));
+
+        let cli = Cli::try_parse_from([
+            "spectre",
+            "query",
+            "cdms",
+            "28503",
+            "--unit",
+            "cm-1",
+            "--audit",
+        ])
+        .unwrap();
+        let Command::Query(query) = cli.command;
+        let SourceCommand::Cdms(cdms) = query.source else {
+            panic!("expected CDMS subcommand");
+        };
+        assert_eq!(cdms.source, "28503");
+        assert_eq!(cdms.unit, CatFrequencyUnit::CmInv);
+        assert!(cdms.audit);
     }
 
     #[test]
