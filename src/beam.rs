@@ -1,14 +1,20 @@
 //! Elliptical Gaussian beam geometry, convolution, deconvolution, common beam, kernels,
-//! and photometric conversions.
+//! photometric conversions, and FITS metadata I/O.
+
+mod fits;
 
 use std::f64::consts::PI;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use codata::{BOLTZMANN_CONSTANT, PLANCK_CONSTANT, SPEED_OF_LIGHT_IN_VACUUM};
+use fitsio::errors::Error as FitsioError;
 use planetes_ext::types::RMatrix;
 use thiserror::Error;
 
 use crate::constants::{FWHM_TO_AREA, SIGMA_TO_FWHM};
+
+pub use fits::FitsBeam;
+pub use fits::{read_fits_beams_hdu, read_fits_beams_path, write_fits_beams_table};
 
 const DEG_TO_RAD: f64 = PI / 180.0;
 const ARCMIN_TO_RAD: f64 = PI / (180.0 * 60.0);
@@ -58,6 +64,21 @@ pub enum BeamError {
 
     #[error("invalid photometric input: {0}")]
     InvalidPhotometry(&'static str),
+
+    #[error("no BMAJ header keyword or beam HISTORY entry found in FITS HDU")]
+    MissingFitsBeam,
+
+    #[error("unsupported FITS angular unit `{0}`")]
+    UnsupportedFitsUnit(String),
+
+    #[error("FITS error: {0}")]
+    Fits(String),
+}
+
+impl From<FitsioError> for BeamError {
+    fn from(err: FitsioError) -> Self {
+        Self::Fits(err.to_string())
+    }
 }
 
 /// Plane angle stored canonically in radians.
