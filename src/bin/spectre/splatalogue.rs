@@ -5,9 +5,9 @@ use std::io::Write;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::args::nonnegative_range;
 use crate::args::OutputFormat;
 use crate::args::SplatalogueArgs;
+use crate::args::nonnegative_range;
 use crate::format::{Column, Table};
 use crate::http::HttpClient;
 use crate::suggest::{closest_matches, format_did_you_mean};
@@ -286,7 +286,9 @@ fn parse_linelists(requested: &[String]) -> Result<LineListFlags, Box<dyn Error>
             other => {
                 let suggestions = closest_matches(other, KNOWN_LINELISTS, 3);
                 return match format_did_you_mean(&suggestions) {
-                    Some(hint) => Err(format!("unknown Splatalogue line list \"{item}\" ({hint})").into()),
+                    Some(hint) => {
+                        Err(format!("unknown Splatalogue line list \"{item}\" ({hint})").into())
+                    }
                     None => Err(format!(
                         "unknown Splatalogue line list \"{item}\" (expected one of: {})",
                         KNOWN_LINELISTS.join(", ")
@@ -615,7 +617,9 @@ mod tests {
         let flags = parse_linelists(&["cdms".to_owned(), "jpl".to_owned()]).unwrap();
         assert!(flags.cdms && flags.jpl && !flags.lovas);
 
-        let err = parse_linelists(&["cdm".to_owned()]).unwrap_err().to_string();
+        let err = parse_linelists(&["cdm".to_owned()])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("did you mean: cdms?"));
     }
 
