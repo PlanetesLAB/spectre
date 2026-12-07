@@ -1,8 +1,9 @@
-//! Elliptical Gaussian beam geometry, convolution, and deconvolution.
+//! Elliptical Gaussian beam geometry, convolution, deconvolution, common beam, and kernels.
 
 use std::f64::consts::PI;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+use planetes_ext::types::RMatrix;
 use thiserror::Error;
 
 use crate::constants::{FWHM_TO_AREA, SIGMA_TO_FWHM};
@@ -18,7 +19,9 @@ const MAS2_TO_SR: f64 = MAS_TO_RAD * MAS_TO_RAD;
 /// Errors returned when constructing or operating on a [`Beam`].
 #[derive(Debug, Error, PartialEq)]
 pub enum BeamError {
-    #[error("beam axes must be finite and nonnegative (major = {major_rad} rad, minor = {minor_rad} rad)")]
+    #[error(
+        "beam axes must be finite and nonnegative (major = {major_rad} rad, minor = {minor_rad} rad)"
+    )]
     InvalidAxis { major_rad: f64, minor_rad: f64 },
 
     #[error("beam position angle must be finite ({pa_rad} rad)")]
@@ -32,6 +35,15 @@ pub enum BeamError {
 
     #[error("beam could not be deconvolved")]
     UnresolvedDeconvolution,
+
+    #[error("cannot compute a common beam from an empty slice")]
+    EmptyBeamSet,
+
+    #[error("failed to solve for a common enclosing beam")]
+    CommonBeamFailed,
+
+    #[error("invalid beam kernel specification: {0}")]
+    InvalidKernelSpec(&'static str),
 }
 
 /// Plane angle stored canonically in radians.
@@ -447,6 +459,124 @@ impl Beam {
         })
     }
 
+    /// Computes the smallest-area Gaussian beam that encloses both `self` and `other`
+    /// such that each can be deconvolved from (or equals) the result.
+    ///
+    /// # Errors
+    /// Returns [`BeamError::CommonBeamFailed`] if no enclosing beam converges.
+    pub fn common_beam_with(self, other: Self) -> Result<Self, BeamError> {
+        common_beam(&[self, other])
+    }
+
+    /// Evaluates a unit-sum 2D elliptical Gaussian convolution kernel on an image grid
+    /// with square pixel scale `pixel_scale`.
+    ///
+    /// Array axes follow `(ny, nx)` (`row = y` increasing North, `col = x` increasing West),
+    /// matching standard celestial FITS orientation where position angle is measured
+    /// East of North (counterclockwise from $+y$ toward $-x$).
+    ///
+    /// If `shape` is `None`, each axis is sized to the smallest odd integer covering
+    /// $\pm 4\sigma$ along that image axis. If `shape` is `Some((ny, nx))`, both dimensions
+    /// must be positive and odd.
+    ///
+    /// # Errors
+    /// Returns [`BeamError::InvalidKernelSpec`] if `pixel_scale` is non-positive or non-finite,
+    /// if the beam has a zero axis, or if a supplied `shape` has an even or zero dimension.
+    pub fn as_kernel(
+        self,
+        pixel_scale: Angle,
+        shape: Option<(usize, usize)>,
+    ) -> Result<RMatrix, BeamError> {
+        const SUPPORT_SCALING: f64 = 8.0;
+
+        let scale = pixel_scale.as_rad();
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(BeamError::InvalidKernelSpec(
+                "pixel scale must be positive and finite",
+            ));
+        }
+        let sigma_maj = self.sigma_major().as_rad() / scale;
+        let sigma_min = self.sigma_minor().as_rad() / scale;
+        if sigma_maj <= 0.0 || sigma_min <= 0.0 {
+            return Err(BeamError::InvalidKernelSpec(
+                "beam axes must be positive to evaluate a Gaussian kernel",
+            ));
+        }
+
+        let (sin_pa, cos_pa) = self.pa.as_rad().sin_cos();
+        let (ny, nx) = if let Some((ny, nx)) = shape {
+            if ny == 0 || nx == 0 || ny.is_multiple_of(2) || nx.is_multiple_of(2) {
+                return Err(BeamError::InvalidKernelSpec(
+                    "kernel shape dimensions must be positive odd integers",
+                ));
+            }
+            (ny, nx)
+        } else {
+            let x_ext = (sigma_maj * sin_pa).hypot(sigma_min * cos_pa);
+            let y_ext = (sigma_maj * cos_pa).hypot(sigma_min * sin_pa);
+            (
+                round_up_to_odd(SUPPORT_SCALING * y_ext),
+                round_up_to_odd(SUPPORT_SCALING * x_ext),
+            )
+        };
+
+        let cy = usize_to_f64(ny / 2);
+        let cx = usize_to_f64(nx / 2);
+        let inv_2maj2 = 0.5 / (sigma_maj * sigma_maj);
+        let inv_2min2 = 0.5 / (sigma_min * sigma_min);
+
+        let mut kernel = RMatrix::zeros((ny, nx));
+        let mut sum = 0.0;
+        for row in 0..ny {
+            let y = usize_to_f64(row) - cy;
+            for col in 0..nx {
+                let x = usize_to_f64(col) - cx;
+                // Position angle is CCW from North (+y toward -x).
+                let u_maj = -x * sin_pa + y * cos_pa;
+                let u_min = -x * cos_pa - y * sin_pa;
+                let value = (-(u_maj * u_maj * inv_2maj2 + u_min * u_min * inv_2min2)).exp();
+                kernel[[row, col]] = value;
+                sum += value;
+            }
+        }
+        if sum > 0.0 {
+            kernel.mapv_inplace(|value| value / sum);
+        }
+        Ok(kernel)
+    }
+
+    /// Evaluates the 2D Gaussian convolution kernel that smooths `self` to `target`.
+    ///
+    /// If `self == target`, returns a unit delta kernel (`1.0` at the center pixel,
+    /// `1 x 1` when `shape` is `None`).
+    ///
+    /// # Errors
+    /// Returns [`BeamError::UnresolvedDeconvolution`] if `self` cannot be smoothed to
+    /// `target`, or [`BeamError::InvalidKernelSpec`] if `pixel_scale` or `shape` is invalid.
+    pub fn matching_kernel(
+        self,
+        target: Self,
+        pixel_scale: Angle,
+        shape: Option<(usize, usize)>,
+    ) -> Result<RMatrix, BeamError> {
+        if self == target {
+            let (ny, nx) = if let Some((ny, nx)) = shape {
+                if ny == 0 || nx == 0 || ny.is_multiple_of(2) || nx.is_multiple_of(2) {
+                    return Err(BeamError::InvalidKernelSpec(
+                        "kernel shape dimensions must be positive odd integers",
+                    ));
+                }
+                (ny, nx)
+            } else {
+                (1, 1)
+            };
+            let mut delta = RMatrix::zeros((ny, nx));
+            delta[[ny / 2, nx / 2]] = 1.0;
+            return Ok(delta);
+        }
+        target.deconvolve(self)?.as_kernel(pixel_scale, shape)
+    }
+
     fn covariance_deg2(self) -> (f64, f64, f64) {
         let maj = self.major.as_deg();
         let min = self.minor.as_deg();
@@ -492,9 +622,253 @@ impl PartialEq for Beam {
     }
 }
 
+/// Computes the smallest-area elliptical Gaussian beam enclosing every beam in `beams`
+/// such that each input beam either equals or can be deconvolved from the result.
+///
+/// Uses a centered 2D Khachiyan minimum-volume enclosing ellipse algorithm over sampled
+/// beam boundaries, automatically inflating by up to $10^{-3}$ relative margin if needed
+/// so every input beam is strictly deconvolvable.
+///
+/// # Errors
+/// Returns [`BeamError::EmptyBeamSet`] if `beams` is empty, or
+/// [`BeamError::CommonBeamFailed`] if the solver does not converge to a valid enclosing beam.
+pub fn common_beam(beams: &[Beam]) -> Result<Beam, BeamError> {
+    const SAMPLES_PER_BEAM: usize = 200;
+    const KHACHIYAN_TOL: f64 = 1e-5;
+    const MAX_KHACHIYAN_ITERS: usize = 10_000;
+    const EPSILON_STEPS: usize = 10;
+    const MIN_EPSILON: f64 = 5e-4;
+    const MAX_EPSILON: f64 = 1e-3;
+
+    let Some(&first) = beams.first() else {
+        return Err(BeamError::EmptyBeamSet);
+    };
+    if beams.len() == 1 {
+        return Ok(first);
+    }
+
+    let largest = beams
+        .iter()
+        .copied()
+        .max_by(|a, b| a.area().as_sr().total_cmp(&b.area().as_sr()))
+        .unwrap_or(first);
+    if encloses_all(largest, beams) {
+        return Ok(largest);
+    }
+
+    for step in 0..EPSILON_STEPS {
+        let frac = usize_to_f64(step) / usize_to_f64(EPSILON_STEPS - 1);
+        let epsilon = MIN_EPSILON + frac * (MAX_EPSILON - MIN_EPSILON);
+
+        let points = sample_beam_boundaries(beams, SAMPLES_PER_BEAM, epsilon);
+        if let Ok(candidate) = centered_mvee_beam(&points, KHACHIYAN_TOL, MAX_KHACHIYAN_ITERS)
+            && encloses_all(candidate, beams)
+        {
+            return Ok(candidate);
+        }
+    }
+
+    Err(BeamError::CommonBeamFailed)
+}
+
+fn encloses_all(candidate: Beam, beams: &[Beam]) -> bool {
+    beams
+        .iter()
+        .all(|&beam| beam.is_pointlike() || candidate == beam || candidate.deconvolve(beam).is_ok())
+}
+
+fn sample_beam_boundaries(beams: &[Beam], npts: usize, epsilon: f64) -> Vec<(f64, f64)> {
+    // Half-circle sampling suffices by central symmetry of origin-centered ellipses.
+    let half = npts / 2;
+    let mut points = Vec::with_capacity(beams.len() * half);
+    let scale = 1.0 + epsilon;
+
+    for &beam in beams {
+        if beam.is_pointlike() {
+            continue;
+        }
+        let maj = beam.major().as_deg() * scale;
+        let min = beam.minor().as_deg() * scale;
+        let (sin_pa, cos_pa) = beam.pa().as_rad().sin_cos();
+
+        for i in 0..half {
+            let phi = PI * usize_to_f64(i) / usize_to_f64(half);
+            let (sin_phi, cos_phi) = phi.sin_cos();
+            let x = maj * cos_phi;
+            let y = min * sin_phi;
+            points.push((x * cos_pa - y * sin_pa, x * sin_pa + y * cos_pa));
+        }
+    }
+    points
+}
+
+fn weighted_scatter(points: &[(f64, f64)], weights: &[f64]) -> (f64, f64, f64) {
+    let mut x00 = 0.0;
+    let mut x01 = 0.0;
+    let mut x11 = 0.0;
+    for (&(px, py), &w) in points.iter().zip(weights) {
+        if w > 0.0 {
+            x00 += w * px * px;
+            x01 += w * px * py;
+            x11 += w * py * py;
+        }
+    }
+    (x00, x01, x11)
+}
+
+fn initial_extreme_pair(points: &[(f64, f64)]) -> Result<(usize, usize), BeamError> {
+    if points.len() < 2 {
+        return Err(BeamError::CommonBeamFailed);
+    }
+    let (idx_a, max_r2) =
+        points
+            .iter()
+            .enumerate()
+            .fold((0, 0.0_f64), |(best_i, best_r2), (i, &(px, py))| {
+                let r2 = px * px + py * py;
+                if r2 > best_r2 {
+                    (i, r2)
+                } else {
+                    (best_i, best_r2)
+                }
+            });
+    if max_r2 <= 0.0 {
+        return Err(BeamError::CommonBeamFailed);
+    }
+    let (ax, ay) = points[idx_a];
+    let (idx_b, max_proj) =
+        points
+            .iter()
+            .enumerate()
+            .fold((0, 0.0_f64), |(best_i, best_p), (i, &(px, py))| {
+                let proj = (ax * py - ay * px).abs();
+                if proj > best_p {
+                    (i, proj)
+                } else {
+                    (best_i, best_p)
+                }
+            });
+    if max_proj <= 0.0 {
+        return Err(BeamError::CommonBeamFailed);
+    }
+    Ok((idx_a, idx_b))
+}
+
+fn centered_mvee_beam(
+    points: &[(f64, f64)],
+    tolerance: f64,
+    max_iters: usize,
+) -> Result<Beam, BeamError> {
+    let (idx_a, idx_b) = initial_extreme_pair(points)?;
+
+    let mut u = vec![0.0; points.len()];
+    u[idx_a] = 0.5;
+    u[idx_b] = 0.5;
+    let (mut x00, mut x01, mut x11) = weighted_scatter(points, &u);
+
+    let mut converged = false;
+    for iter in 0..max_iters {
+        let det = x00 * x11 - x01 * x01;
+        if det <= 0.0 || !det.is_finite() {
+            return Err(BeamError::CommonBeamFailed);
+        }
+        let inv00 = x11 / det;
+        let inv01 = -x01 / det;
+        let inv11 = x00 / det;
+
+        let mut max_val = f64::NEG_INFINITY;
+        let mut max_idx = 0;
+        let mut min_val = f64::INFINITY;
+        let mut min_idx = 0;
+        for (idx, &(px, py)) in points.iter().enumerate() {
+            let val = inv00 * px * px + 2.0 * inv01 * px * py + inv11 * py * py;
+            if val > max_val {
+                max_val = val;
+                max_idx = idx;
+            }
+            if u[idx] > 0.0 && val < min_val {
+                min_val = val;
+                min_idx = idx;
+            }
+        }
+
+        if max_val - 2.0 <= 2.0 * tolerance {
+            converged = true;
+            break;
+        }
+
+        // Exact pairwise step transferring weight from min_idx to max_idx.
+        let (px, py) = points[max_idx];
+        let (qx, qy) = points[min_idx];
+        let cross = px * qy - py * qx;
+        let denom = 2.0 * cross * cross;
+        let u_min = u[min_idx];
+        let gamma = if denom > 0.0 {
+            (det * (max_val - min_val) / denom).min(u_min)
+        } else {
+            u_min
+        };
+        let delta = if gamma >= u_min * (1.0 - 1e-15) {
+            u[max_idx] += u_min;
+            u[min_idx] = 0.0;
+            u_min
+        } else {
+            u[max_idx] += gamma;
+            u[min_idx] -= gamma;
+            gamma
+        };
+        x00 += delta * (px * px - qx * qx);
+        x01 += delta * (px * py - qx * qy);
+        x11 += delta * (py * py - qy * qy);
+
+        if iter % 64 == 63 {
+            (x00, x01, x11) = weighted_scatter(points, &u);
+        }
+    }
+
+    if !converged {
+        return Err(BeamError::CommonBeamFailed);
+    }
+
+    (x00, x01, x11) = weighted_scatter(points, &u);
+
+    // Covariance of the enclosing ellipse is 2 * X(u), scaled by (1 + tol) for safety.
+    let infl = 1.0 + tolerance;
+    let s00 = 2.0 * x00;
+    let s01 = 2.0 * x01;
+    let s11 = 2.0 * x11;
+
+    let trace = s00 + s11;
+    let disc = (s00 - s11).hypot(2.0 * s01);
+    let major_deg = trace.midpoint(disc).max(0.0).sqrt() * infl;
+    let minor_deg = (0.5 * (trace - disc)).max(0.0).sqrt() * infl;
+    let pa = position_angle_from_cov_deg2(s00, s11, -2.0 * s01);
+
+    Beam::new(Angle::from_deg(major_deg), Angle::from_deg(minor_deg), pa)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bounded kernel index or small sample count"
+)]
+const fn usize_to_f64(value: usize) -> f64 {
+    value as f64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "positive bounded kernel extent"
+)]
+fn round_up_to_odd(extent: f64) -> usize {
+    let n = (extent.ceil() as usize).max(1);
+    if n.is_multiple_of(2) { n + 1 } else { n }
+}
+
 #[cfg(test)]
 mod tests {
     use super::BeamError;
+    use super::common_beam;
     use super::{Angle, Beam, SolidAngle};
 
     #[test]
@@ -638,5 +1012,150 @@ mod tests {
         assert!((combined.major().as_arcsec() - expected).abs() < 1e-12);
         assert!((combined.minor().as_arcsec() - expected).abs() < 1e-12);
         assert_eq!(combined.pa().as_rad(), 0.0);
+    }
+
+    #[test]
+    fn solves_common_beam_for_single_nested_orthogonal_and_multi_beam_sets() {
+        assert_eq!(common_beam(&[]), Err(BeamError::EmptyBeamSet));
+
+        let small = Beam::new(
+            Angle::from_arcsec(1.0),
+            Angle::from_arcsec(0.8),
+            Angle::from_deg(20.0),
+        )
+        .unwrap();
+        let big = Beam::new(
+            Angle::from_arcsec(2.5),
+            Angle::from_arcsec(2.0),
+            Angle::from_deg(-15.0),
+        )
+        .unwrap();
+
+        assert_eq!(common_beam(&[small]).unwrap(), small);
+        assert_eq!(common_beam(&[small, big]).unwrap(), big);
+
+        // Two identical perpendicular beams have a circular enclosing beam with FWHM ~ 4".
+        let b0 = Beam::new(
+            Angle::from_arcsec(4.0),
+            Angle::from_arcsec(2.0),
+            Angle::from_deg(0.0),
+        )
+        .unwrap();
+        let b90 = Beam::new(
+            Angle::from_arcsec(4.0),
+            Angle::from_arcsec(2.0),
+            Angle::from_deg(90.0),
+        )
+        .unwrap();
+        let cb_ortho = b0.common_beam_with(b90).unwrap();
+        assert!((cb_ortho.major().as_arcsec() - 4.0).abs() < 0.01);
+        assert!((cb_ortho.minor().as_arcsec() - 4.0).abs() < 0.01);
+        assert!(cb_ortho.deconvolve(b0).is_ok());
+        assert!(cb_ortho.deconvolve(b90).is_ok());
+
+        // Set of tilted ALMA-like channel beams.
+        let beams = [
+            Beam::new(
+                Angle::from_arcsec(0.18),
+                Angle::from_arcsec(0.11),
+                Angle::from_deg(15.0),
+            )
+            .unwrap(),
+            Beam::new(
+                Angle::from_arcsec(0.17),
+                Angle::from_arcsec(0.12),
+                Angle::from_deg(45.0),
+            )
+            .unwrap(),
+            Beam::new(
+                Angle::from_arcsec(0.16),
+                Angle::from_arcsec(0.13),
+                Angle::from_deg(-10.0),
+            )
+            .unwrap(),
+            Beam::new(
+                Angle::from_arcsec(0.19),
+                Angle::from_arcsec(0.10),
+                Angle::from_deg(25.0),
+            )
+            .unwrap(),
+        ];
+        let cb = common_beam(&beams).unwrap();
+        for beam in beams {
+            assert!(cb == beam || cb.deconvolve(beam).is_ok());
+        }
+        // Enclosing ellipse should be tighter than the naive 0.19" bounding circle.
+        let bounding_circle = Beam::circular(Angle::from_arcsec(0.19)).unwrap();
+        assert!(cb.area() < bounding_circle.area());
+
+        // Nearly circular beams rotated by 60 deg.
+        let near_circ = [
+            Beam::new(Angle::from_arcsec(1.001), Angle::from_arcsec(1.0), Angle::from_deg(0.0)).unwrap(),
+            Beam::new(Angle::from_arcsec(1.001), Angle::from_arcsec(1.0), Angle::from_deg(60.0)).unwrap(),
+            Beam::new(Angle::from_arcsec(1.001), Angle::from_arcsec(1.0), Angle::from_deg(120.0)).unwrap(),
+        ];
+        let cb_nc = common_beam(&near_circ).unwrap();
+        for beam in near_circ {
+            assert!(cb_nc == beam || cb_nc.deconvolve(beam).is_ok());
+        }
+        assert!((cb_nc.major().as_arcsec() - 1.001).abs() < 0.005);
+        assert!((cb_nc.minor().as_arcsec() - 1.001).abs() < 0.005);
+    }
+
+    #[test]
+    fn evaluates_oriented_gaussian_and_matching_kernels() {
+        let pix = Angle::from_arcsec(0.05);
+        let beam = Beam::new(
+            Angle::from_arcsec(0.40),
+            Angle::from_arcsec(0.20),
+            Angle::from_deg(0.0),
+        )
+        .unwrap();
+
+        let kernel = beam.as_kernel(pix, None).unwrap();
+        let (ny, nx) = kernel.dim();
+        assert_eq!(ny % 2, 1);
+        assert_eq!(nx % 2, 1);
+        assert!(ny > nx);
+        assert!((kernel.sum() - 1.0).abs() < 1e-12);
+
+        // Verify second moments recover (sigma_maj, sigma_min) along (y, x) for PA = 0.
+        let cy = super::usize_to_f64(ny / 2);
+        let cx = super::usize_to_f64(nx / 2);
+        let mut var_y = 0.0;
+        let mut var_x = 0.0;
+        for row in 0..ny {
+            let y = super::usize_to_f64(row) - cy;
+            for col in 0..nx {
+                let x = super::usize_to_f64(col) - cx;
+                let w = kernel[[row, col]];
+                var_y += w * y * y;
+                var_x += w * x * x;
+            }
+        }
+        let expected_sig_y = beam.sigma_major().as_arcsec() / pix.as_arcsec();
+        let expected_sig_x = beam.sigma_minor().as_arcsec() / pix.as_arcsec();
+        assert!((var_y.sqrt() - expected_sig_y).abs() < 1e-3);
+        assert!((var_x.sqrt() - expected_sig_x).abs() < 1e-3);
+
+        // PA = +45 deg (East of North): major axis aligns along (-x, +y), so kernel[cy+2, cx-2] > kernel[cy+2, cx+2].
+        let tilted = Beam::new(
+            Angle::from_arcsec(0.40),
+            Angle::from_arcsec(0.15),
+            Angle::from_deg(45.0),
+        )
+        .unwrap();
+        let k45 = tilted.as_kernel(pix, Some((15, 15))).unwrap();
+        assert!(k45[[9, 5]] > k45[[9, 9]]);
+
+        // Matching kernel: identical beams return a delta kernel; smoothing to a larger beam succeeds.
+        let delta = beam.matching_kernel(beam, pix, None).unwrap();
+        assert_eq!(delta.dim(), (1, 1));
+        assert!((delta[[0, 0]] - 1.0).abs() < 1e-15);
+
+        let target = Beam::circular(Angle::from_arcsec(0.50)).unwrap();
+        let smooth = beam.matching_kernel(target, pix, None).unwrap();
+        assert!((smooth.sum() - 1.0).abs() < 1e-12);
+        assert!(target.matching_kernel(beam, pix, None).is_err());
     }
 }
