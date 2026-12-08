@@ -2,6 +2,9 @@
 //! and moment maps.
 
 mod fits;
+mod moments;
+
+pub use moments::Map2D;
 
 use std::ops::Range;
 

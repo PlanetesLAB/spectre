@@ -147,7 +147,10 @@ pub(crate) fn write_spatial_wcs(
     Ok(())
 }
 
-fn read_spatial_wcs(fits_file: &mut FitsFile, hdu: &FitsHdu) -> Result<SpatialWcs, CubeError> {
+pub(crate) fn read_spatial_wcs(
+    fits_file: &mut FitsFile,
+    hdu: &FitsHdu,
+) -> Result<SpatialWcs, CubeError> {
     let ctype1 = read_optional_string(fits_file, hdu, "CTYPE1")?
         .unwrap_or_else(|| "RA---SIN".to_string());
     let ctype2 = read_optional_string(fits_file, hdu, "CTYPE2")?
@@ -402,7 +405,7 @@ fn read_optional_f64(
     }
 }
 
-fn read_optional_string(
+pub(crate) fn read_optional_string(
     fits_file: &mut FitsFile,
     hdu: &FitsHdu,
     key: &str,
