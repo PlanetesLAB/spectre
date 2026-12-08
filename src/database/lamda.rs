@@ -15,7 +15,7 @@ use crate::database::{Energy, Level};
 
 /// Errors returned when reading a LAMDA file.
 #[derive(Debug, Error)]
-pub enum LAMDAError {
+pub enum LamdaError {
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
 
@@ -58,29 +58,30 @@ pub struct RadTransition {
     pub energy: f64,
 }
 
+/// One collisional de-excitation transition for a single collision partner.
+///
+/// Downward rate coefficients in [`Self::rates`] (in $\mathrm{cm}^{3}\,\mathrm{s}^{-1}$)
+/// align element-for-element with [`CollSet::temps`].
 #[derive(Debug, Clone)]
-pub struct CollRate {
-    pub temp: f64,
-    pub rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ColliTransition {
+pub struct CollTransition {
     pub partner: String,
     pub id: usize,
     pub up: usize,
     pub low: usize,
-    pub coll_rates: Vec<CollRate>,
+    pub rates: Vec<f64>,
 }
 
+/// Tabulated collisional rate coefficients for one collision partner.
 #[derive(Debug, Clone)]
 pub struct CollSet {
+    /// Tabulated kinetic temperatures in $\mathrm{K}$.
     pub temps: Vec<f64>,
-    pub coll_transitions: Vec<ColliTransition>,
+    pub coll_transitions: Vec<CollTransition>,
 }
 
+/// Parsed molecular data from a LAMDA datafile.
 #[derive(Debug, Default, Clone)]
-pub struct LAMDAData {
+pub struct LamdaData {
     pub name: String,
     pub weight: f64,
     levels: Vec<Level>,
@@ -89,7 +90,7 @@ pub struct LAMDAData {
     pub collsets: HashMap<String, CollSet>,
 }
 
-impl LAMDAData {
+impl LamdaData {
     /// Physical levels in file order.
     #[must_use]
     pub fn levels(&self) -> &[Level] {
@@ -100,6 +101,13 @@ impl LAMDAData {
     #[must_use]
     pub fn level_metadata(&self) -> &[LevelMetadata] {
         &self.level_metadata
+    }
+
+    /// Maps a 1-based LAMDA level identifier (`id`) to its 0-based index in
+    /// [`Self::levels`] and [`Self::level_metadata`], or `None` if out of range.
+    #[must_use]
+    pub fn level_index(&self, id: usize) -> Option<usize> {
+        id.checked_sub(1).filter(|&idx| idx < self.levels.len())
     }
 
     /// Evaluates the direct level-sum partition function at `temperature_k` (in $\mathrm{K}$):
@@ -121,14 +129,14 @@ impl LAMDAData {
     /// # Errors
     /// Returns an error if the reader fails to read a line, or if the data is malformed.
     #[allow(clippy::too_many_lines)]
-    pub fn from_reader<R: BufRead>(mut reader: R) -> Result<Self, LAMDAError> {
+    pub fn from_reader<R: BufRead>(mut reader: R) -> Result<Self, LamdaError> {
         let mut buf = String::new();
 
         // Molecule name
         skip_line(&mut reader, &mut buf)?;
         buf.clear();
         if reader.read_line(&mut buf)? == 0 {
-            return Err(LAMDAError::ParseError("Missing molecule name".into()));
+            return Err(LamdaError::ParseError("Missing molecule name".into()));
         }
         let molecule_name = buf.trim().to_string();
 
@@ -136,7 +144,7 @@ impl LAMDAData {
         skip_line(&mut reader, &mut buf)?;
         buf.clear();
         if reader.read_line(&mut buf)? == 0 {
-            return Err(LAMDAError::ParseError("Missing molecule weight".into()));
+            return Err(LamdaError::ParseError("Missing molecule weight".into()));
         }
         let molecule_weight: f64 = buf.trim().parse()?;
 
@@ -145,7 +153,7 @@ impl LAMDAData {
         reader.read_line(&mut buf)?;
         buf.clear();
         if reader.read_line(&mut buf)? == 0 {
-            return Err(LAMDAError::ParseError("Missing level count".into()));
+            return Err(LamdaError::ParseError("Missing level count".into()));
         }
         let level_count: usize = buf.trim().parse()?;
 
@@ -157,7 +165,7 @@ impl LAMDAData {
         for _ in 0..level_count {
             buf.clear();
             if reader.read_line(&mut buf)? == 0 {
-                return Err(LAMDAError::ParseError(
+                return Err(LamdaError::ParseError(
                     "Unexpected EOF in levels section".into(),
                 ));
             }
@@ -165,21 +173,21 @@ impl LAMDAData {
             let mut fields = buf.split_whitespace();
             let id: usize = fields
                 .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing level ID".into()))?
+                .ok_or_else(|| LamdaError::ParseError("Missing level ID".into()))?
                 .parse()?;
             let expected_id = levels.len() + 1;
             if id != expected_id {
-                return Err(LAMDAError::ParseError(format!(
+                return Err(LamdaError::ParseError(format!(
                     "expected level ID {expected_id}, found {id}"
                 )));
             }
             let energy: f64 = fields
                 .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing level energy".into()))?
+                .ok_or_else(|| LamdaError::ParseError("Missing level energy".into()))?
                 .parse()?;
             let weight: f64 = fields
                 .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing level weight".into()))?
+                .ok_or_else(|| LamdaError::ParseError("Missing level weight".into()))?
                 .parse()?;
             let rest: Vec<&str> = fields.take_while(|s| !s.starts_with('!')).collect();
             let j = rest.first().map_or(0, |s| s.parse().unwrap_or(0));
@@ -201,7 +209,7 @@ impl LAMDAData {
         skip_line(&mut reader, &mut buf)?;
         buf.clear();
         if reader.read_line(&mut buf)? == 0 {
-            return Err(LAMDAError::ParseError(
+            return Err(LamdaError::ParseError(
                 "Missing radiative transition count".into(),
             ));
         }
@@ -214,7 +222,7 @@ impl LAMDAData {
         for _ in 0..rad_transition_count {
             buf.clear();
             if reader.read_line(&mut buf)? == 0 {
-                return Err(LAMDAError::ParseError(
+                return Err(LamdaError::ParseError(
                     "Unexpected EOF in radiative transitions section".into(),
                 ));
             }
@@ -224,19 +232,19 @@ impl LAMDAData {
 
             let id: usize = fields
                 .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing radiative transition ID".into()))?
+                .ok_or_else(|| LamdaError::ParseError("Missing radiative transition ID".into()))?
                 .parse()?;
             let upper_level: usize = fields
                 .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing upper level".into()))?
+                .ok_or_else(|| LamdaError::ParseError("Missing upper level".into()))?
                 .parse()?;
             let lower_level: usize = fields
                 .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing lower level".into()))?
+                .ok_or_else(|| LamdaError::ParseError("Missing lower level".into()))?
                 .parse()?;
             let einst_a: f64 = fields
                 .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing Einstein A coefficient".into()))?
+                .ok_or_else(|| LamdaError::ParseError("Missing Einstein A coefficient".into()))?
                 .parse()?;
             let tabulated_frequency = fields.next().map(str::parse).transpose()?;
             let tabulated_upper_energy = fields.next().map(str::parse).transpose()?;
@@ -244,7 +252,7 @@ impl LAMDAData {
             if !(1..=level_count).contains(&upper_level)
                 || !(1..=level_count).contains(&lower_level)
             {
-                return Err(LAMDAError::ParseError(format!(
+                return Err(LamdaError::ParseError(format!(
                     "radiative transition {id} refers to a level outside 1..={level_count}"
                 )));
             }
@@ -257,7 +265,7 @@ impl LAMDAData {
                 let gap = upper_energy.as_wavenumber_cm_inv() - lower_energy.as_wavenumber_cm_inv();
                 let freq = gap * (codata::SPEED_OF_LIGHT_IN_VACUUM_CGS * 1e-9);
                 if !freq.is_finite() || freq <= 0.0 {
-                    return Err(LAMDAError::ParseError(format!(
+                    return Err(LamdaError::ParseError(format!(
                         "cannot derive a positive frequency for radiative transition {id}"
                     )));
                 }
@@ -294,7 +302,7 @@ impl LAMDAData {
             let partner_id = buf
                 .split_whitespace()
                 .next()
-                .ok_or_else(|| LAMDAError::ParseError("Missing partner ID".into()))?;
+                .ok_or_else(|| LamdaError::ParseError("Missing partner ID".into()))?;
 
             let partner_name = match partner_id {
                 "1" => "H2",
@@ -305,7 +313,7 @@ impl LAMDAData {
                 "6" => "He",
                 "7" => "H+",
                 _ => {
-                    return Err(LAMDAError::ParseError(
+                    return Err(LamdaError::ParseError(
                         "Invalid partner transition ID".into(),
                     ));
                 }
@@ -333,11 +341,11 @@ impl LAMDAData {
                 .take(colli_temp_count)
                 .map(|x| {
                     x.parse::<f64>()
-                        .map_err(|e| LAMDAError::ParseError(e.to_string()))
+                        .map_err(|e| LamdaError::ParseError(e.to_string()))
                 })
                 .collect::<Result<_, _>>()?;
             if temps.len() < colli_temp_count {
-                return Err(LAMDAError::ParseError(format!(
+                return Err(LamdaError::ParseError(format!(
                     "{partner_name}: {} temperatures listed, {colli_temp_count} declared",
                     temps.len()
                 )));
@@ -354,47 +362,44 @@ impl LAMDAData {
 
                 let id: usize = fields
                     .next()
-                    .ok_or_else(|| LAMDAError::ParseError("missing id".into()))?
+                    .ok_or_else(|| LamdaError::ParseError("missing id".into()))?
                     .parse()?;
                 let up: usize = fields
                     .next()
-                    .ok_or_else(|| LAMDAError::ParseError("missing up".into()))?
+                    .ok_or_else(|| LamdaError::ParseError("missing up".into()))?
                     .parse()?;
                 let low: usize = fields
                     .next()
-                    .ok_or_else(|| LAMDAError::ParseError("missing low".into()))?
+                    .ok_or_else(|| LamdaError::ParseError("missing low".into()))?
                     .parse()?;
 
                 if !(1..=level_count).contains(&up) || !(1..=level_count).contains(&low) {
-                    return Err(LAMDAError::ParseError(format!(
+                    return Err(LamdaError::ParseError(format!(
                         "{partner_name}: collisional transition {id} refers to a level outside 1..={level_count}"
                     )));
                 }
-                let rates: Vec<&str> = fields
+                let raw_rates: Vec<&str> = fields
                     .take_while(|s| !s.starts_with('!'))
                     .take(temps.len())
                     .collect();
-                if rates.len() < temps.len() {
-                    return Err(LAMDAError::ParseError(format!(
+                if raw_rates.len() < temps.len() {
+                    return Err(LamdaError::ParseError(format!(
                         "{partner_name}: collisional transition {id} has {} rates for {} temperatures",
-                        rates.len(),
+                        raw_rates.len(),
                         temps.len()
                     )));
                 }
-                let mut coll_rates = Vec::with_capacity(temps.len());
-                for (&temp, rate_str) in temps.iter().zip(rates) {
-                    coll_rates.push(CollRate {
-                        temp,
-                        rate: rate_str.parse()?,
-                    });
-                }
+                let rates: Vec<f64> = raw_rates
+                    .into_iter()
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()?;
 
-                coll_transitions.push(ColliTransition {
+                coll_transitions.push(CollTransition {
                     partner: partner_name.to_string(),
                     id,
                     up,
                     low,
-                    coll_rates,
+                    rates,
                 });
             }
 
@@ -406,7 +411,7 @@ impl LAMDAData {
                 },
             );
             if previous.is_some() {
-                return Err(LAMDAError::ParseError(format!(
+                return Err(LamdaError::ParseError(format!(
                     "collision partner {partner_name} listed twice"
                 )));
             }
@@ -426,7 +431,7 @@ impl LAMDAData {
     ///
     /// # Errors
     /// Returns an error if the file cannot be opened, or if the data is malformed.
-    pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self, LAMDAError> {
+    pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self, LamdaError> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         Self::from_reader(reader)
@@ -435,8 +440,8 @@ impl LAMDAData {
 
 #[cfg(test)]
 mod tests {
-    use super::LAMDAData;
-    use super::LAMDAError;
+    use super::LamdaData;
+    use super::LamdaError;
 
     const LEVELS: &str = "\
 !MOLECULE
@@ -450,11 +455,11 @@ X
 2 3.0 3.0 1
 ";
 
-    fn read_lines(rows: &str) -> Result<LAMDAData, LAMDAError> {
+    fn read_lines(rows: &str) -> Result<LamdaData, LamdaError> {
         let count = rows.lines().count();
         let file =
             format!("{LEVELS}!NUMBER OF RADIATIVE TRANSITIONS\n{count}\n!TRANSITIONS\n{rows}");
-        LAMDAData::from_reader(file.as_bytes())
+        LamdaData::from_reader(file.as_bytes())
     }
 
     #[test]
@@ -469,6 +474,10 @@ X
         };
 
         assert!(data.collsets.is_empty());
+        assert_eq!(data.level_index(0), None);
+        assert_eq!(data.level_index(1), Some(0));
+        assert_eq!(data.level_index(2), Some(1));
+        assert_eq!(data.level_index(3), None);
         assert!(!derived.frequency_is_tabulated);
         assert!((derived.freq - 59.958_491_6).abs() < 1e-9);
         assert_eq!(derived.energy, upper_energy);
@@ -481,6 +490,38 @@ X
     }
 
     #[test]
+    fn reads_collisional_rates_aligned_with_temperatures() {
+        let file = format!(
+            "{LEVELS}\
+!NUMBER OF RADIATIVE TRANSITIONS
+1
+!TRANSITIONS
+1 2 1 4.251e-05 60.0 4.32
+!NUMBER OF COLL PARTNERS
+1
+!COLLISIONS BETWEEN
+1 H2
+!NUMBER OF COLL TRANS
+1
+!NUMBER OF COLL TEMPS
+3
+!COLL TEMPS
+10.0 50.0 100.0
+!TRANS + UP + LOW + COLLRATES(cm^3 s^-1)
+1 2 1 1.0e-11 2.5e-11 4.0e-11
+"
+        );
+        let data = LamdaData::from_reader(file.as_bytes()).unwrap();
+        let h2 = &data.collsets["H2"];
+        assert_eq!(h2.temps, [10.0, 50.0, 100.0]);
+        assert_eq!(h2.coll_transitions.len(), 1);
+        let tr = &h2.coll_transitions[0];
+        assert_eq!(tr.up, 2);
+        assert_eq!(tr.low, 1);
+        assert_eq!(tr.rates, [1.0e-11, 2.5e-11, 4.0e-11]);
+    }
+
+    #[test]
     fn rejects_invalid_level_references() {
         for row in ["1 3 1 4.251e-05\n", "1 2 0 4.251e-05\n"] {
             let error = read_lines(row).unwrap_err();
@@ -488,7 +529,7 @@ X
         }
 
         let levels = LEVELS.replace("2 3.0 3.0 1", "1 3.0 3.0 1");
-        let error = LAMDAData::from_reader(levels.as_bytes()).unwrap_err();
+        let error = LamdaData::from_reader(levels.as_bytes()).unwrap_err();
         assert!(error.to_string().contains("expected level ID 2, found 1"));
     }
 
@@ -502,7 +543,7 @@ X
         );
 
         let error = read_lines("1 2 1 4.251e-05 missing\n").unwrap_err();
-        assert!(matches!(error, LAMDAError::ParseFloat(_)));
+        assert!(matches!(error, LamdaError::ParseFloat(_)));
     }
 
     #[test]

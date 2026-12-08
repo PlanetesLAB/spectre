@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use url::Url;
 
-use spectre::database::lamda::LAMDAData;
+use spectre::database::lamda::LamdaData;
 
 use crate::args::nonnegative_range;
 use crate::args::LamdaArgs;
@@ -28,7 +28,7 @@ enum LamdaSource {
 }
 
 struct LoadedLamda {
-    molecule: LAMDAData,
+    molecule: LamdaData,
     provenance: String,
     note: Option<String>,
 }
@@ -80,7 +80,7 @@ fn resolve_source(source: &OsStr) -> Result<LamdaSource, Box<dyn Error>> {
 }
 
 struct DownloadedDataset {
-    molecule: LAMDAData,
+    molecule: LamdaData,
     bytes: Vec<u8>,
     url: String,
     stem: String,
@@ -119,7 +119,7 @@ fn load_source(source: &OsStr, save_path: Option<&Path>) -> Result<LoadedLamda, 
                 );
             }
             let provenance = path.display().to_string();
-            let molecule = LAMDAData::from_path(&path)?;
+            let molecule = LamdaData::from_path(&path)?;
             Ok(LoadedLamda {
                 molecule,
                 provenance,
@@ -166,7 +166,7 @@ fn download_dataset(stem: &str) -> Result<DownloadedDataset, Box<dyn Error>> {
         let url = dataset_url(&candidate)?;
         match client.get_bytes(&url) {
             Ok(bytes) => {
-                let molecule = LAMDAData::from_reader(bytes.as_slice())
+                let molecule = LamdaData::from_reader(bytes.as_slice())
                     .map_err(|error| format!("{url}: {error}"))?;
                 return Ok(DownloadedDataset {
                     molecule,
@@ -208,7 +208,7 @@ fn download_dataset(stem: &str) -> Result<DownloadedDataset, Box<dyn Error>> {
         {
             let url = dataset_url(exact)?;
             let bytes = client.get_bytes(&url)?;
-            let molecule = LAMDAData::from_reader(bytes.as_slice())
+            let molecule = LamdaData::from_reader(bytes.as_slice())
                 .map_err(|error| format!("{url}: {error}"))?;
             return Ok(DownloadedDataset {
                 molecule,
@@ -298,7 +298,7 @@ fn extract_lamda_datasets(html: &str) -> Vec<String> {
     datasets
 }
 
-fn download_lamda_url(source: &str) -> Result<(LAMDAData, Vec<u8>), Box<dyn Error>> {
+fn download_lamda_url(source: &str) -> Result<(LamdaData, Vec<u8>), Box<dyn Error>> {
     let url = Url::parse(source)?;
     let extension = url.path().rsplit_once('.').map(|(_, extension)| extension);
     if url.scheme() != "https"
@@ -312,7 +312,7 @@ fn download_lamda_url(source: &str) -> Result<(LAMDAData, Vec<u8>), Box<dyn Erro
         return Err("expected a direct HTTPS LAMDA .dat download URL".into());
     }
     let bytes = HttpClient::new()?.get_bytes(&url)?;
-    let molecule = LAMDAData::from_reader(bytes.as_slice())
+    let molecule = LamdaData::from_reader(bytes.as_slice())
         .map_err(|error| format!("{url}: {error}"))?;
     Ok((molecule, bytes))
 }
@@ -320,7 +320,7 @@ fn download_lamda_url(source: &str) -> Result<(LAMDAData, Vec<u8>), Box<dyn Erro
 fn build_transitions_table(
     source: String,
     note: Option<String>,
-    molecule: &LAMDAData,
+    molecule: &LamdaData,
     range_ghz: &RangeInclusive<f64>,
 ) -> Table {
     let metadata = molecule.level_metadata();
@@ -413,7 +413,7 @@ fn build_transitions_table(
 fn build_partners_table(
     source: String,
     note: Option<String>,
-    molecule: &LAMDAData,
+    molecule: &LamdaData,
     partner_names: &[&str],
 ) -> Table {
     let columns = vec![
