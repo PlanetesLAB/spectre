@@ -6,8 +6,9 @@ mod fits;
 use std::f64::consts::PI;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
-use codata::{BOLTZMANN_CONSTANT, PLANCK_CONSTANT, SPEED_OF_LIGHT_IN_VACUUM};
+use codata::{BOLTZMANN_CONSTANT, SPEED_OF_LIGHT_IN_VACUUM};
 use fitsio::errors::Error as FitsioError;
+use planetes_ext::physics::Blackbody;
 use planetes_ext::types::RMatrix;
 use thiserror::Error;
 
@@ -378,23 +379,18 @@ impl SurfaceBrightness {
         convention: BrightnessConvention,
     ) -> Result<Self, BeamError> {
         validate_frequency_hz(freq_hz)?;
-        let c2 = SPEED_OF_LIGHT_IN_VACUUM * SPEED_OF_LIGHT_IN_VACUUM;
-        let intensity_si = match convention {
+        let intensity_jy_per_sr = match convention {
             BrightnessConvention::RayleighJeans => {
-                2.0 * BOLTZMANN_CONSTANT * temp_k * freq_hz * freq_hz / c2
+                let c2 = SPEED_OF_LIGHT_IN_VACUUM * SPEED_OF_LIGHT_IN_VACUUM;
+                (2.0 * BOLTZMANN_CONSTANT * temp_k * freq_hz * freq_hz / c2) / JY_TO_SI
             }
             BrightnessConvention::Planck => {
-                if temp_k == 0.0 {
-                    0.0
-                } else {
-                    let h_nu = PLANCK_CONSTANT * freq_hz;
-                    let x = h_nu / (BOLTZMANN_CONSTANT * temp_k.abs());
-                    let mag = (2.0 * h_nu * freq_hz * freq_hz / c2) / x.exp_m1();
-                    if temp_k >= 0.0 { mag } else { -mag }
-                }
+                let mag_cgs = Blackbody::new(temp_k.abs()).b_nu(freq_hz);
+                let signed_cgs = if temp_k >= 0.0 { mag_cgs } else { -mag_cgs };
+                signed_cgs / JY_TO_CGS
             }
         };
-        Ok(Self(intensity_si / JY_TO_SI))
+        Ok(Self(intensity_jy_per_sr))
     }
 
     /// Constructs a surface brightness from a dimensionless flux contrast
@@ -483,21 +479,15 @@ impl SurfaceBrightness {
         convention: BrightnessConvention,
     ) -> Result<f64, BeamError> {
         validate_frequency_hz(freq_hz)?;
-        let c2 = SPEED_OF_LIGHT_IN_VACUUM * SPEED_OF_LIGHT_IN_VACUUM;
-        let intensity_si = self.0 * JY_TO_SI;
         let temp_k = match convention {
             BrightnessConvention::RayleighJeans => {
-                intensity_si * c2 / (2.0 * BOLTZMANN_CONSTANT * freq_hz * freq_hz)
+                let c2 = SPEED_OF_LIGHT_IN_VACUUM * SPEED_OF_LIGHT_IN_VACUUM;
+                (self.0 * JY_TO_SI) * c2 / (2.0 * BOLTZMANN_CONSTANT * freq_hz * freq_hz)
             }
             BrightnessConvention::Planck => {
-                if intensity_si == 0.0 {
-                    0.0
-                } else {
-                    let h_nu = PLANCK_CONSTANT * freq_hz;
-                    let ratio = (2.0 * h_nu * freq_hz * freq_hz) / (c2 * intensity_si.abs());
-                    let mag = (h_nu / BOLTZMANN_CONSTANT) / ratio.ln_1p();
-                    if intensity_si >= 0.0 { mag } else { -mag }
-                }
+                let i_cgs = self.as_cgs();
+                let mag = Blackbody::temperature_nu(freq_hz, i_cgs.abs());
+                if i_cgs >= 0.0 { mag } else { -mag }
             }
         };
         Ok(temp_k)

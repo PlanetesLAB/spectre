@@ -1,3 +1,4 @@
+use planetes_ext::interp::log_log;
 use thiserror::Error;
 
 /// Errors returned when constructing or evaluating a [`PartitionFunction`].
@@ -102,8 +103,7 @@ impl PartitionFunction {
 
         let (t0, q0) = self.samples[idx - 1];
         let (t1, q1) = self.samples[idx];
-        let weight = (temperature_k.ln() - t0.ln()) / (t1.ln() - t0.ln());
-        Ok((q0.ln() + weight * (q1.ln() - q0.ln())).exp())
+        Ok(log_log(temperature_k, &[t0, t1], &[q0, q1]))
     }
 }
 

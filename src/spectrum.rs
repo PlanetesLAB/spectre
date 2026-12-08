@@ -2,7 +2,10 @@
 //! and line measurements.
 
 use codata::SPEED_OF_LIGHT_IN_VACUUM;
-use planetes_ext::types::RVector;
+use planetes_ext::arrays::CompensatedSum;
+use planetes_ext::arrays::{mad_std, median_in_place};
+use planetes_ext::linalg::solve_linear;
+use planetes_ext::types::{RMatrix, RVector};
 use thiserror::Error;
 
 use crate::constants::SIGMA_TO_FWHM;
@@ -1026,7 +1029,11 @@ impl Spectrum {
         match model {
             BaselineModel::Median => {
                 let mut vals: Vec<f64> = selected.iter().map(|&i| self.flux[i]).collect();
-                let med = median_in_place(&mut vals);
+                let med = median_in_place(&mut vals).ok_or(
+                    SpectrumError::InsufficientChannels(
+                        "continuum estimation requires at least one unmasked channel",
+                    ),
+                )?;
                 Ok(RVector::from_elem(self.len(), med))
             }
             BaselineModel::LinearEndpoints => {
@@ -1148,20 +1155,16 @@ impl Spectrum {
     /// # Errors
     /// Returns [`SpectrumError::InsufficientChannels`] if no unmasked channels are selected.
     pub fn estimate_mad_std(&self, windows: Option<&[(f64, f64)]>) -> Result<f64, SpectrumError> {
-        const MAD_TO_STD: f64 = 1.482_602_218_505_602;
-
         let selected = self.select_window_indices(windows);
         if selected.is_empty() {
             return Err(SpectrumError::InsufficientChannels(
                 "MAD noise estimation requires at least one unmasked channel",
             ));
         }
-        let mut vals: Vec<f64> = selected.iter().map(|&i| self.flux[i]).collect();
-        let med = median_in_place(&mut vals);
-        for v in &mut vals {
-            *v = (*v - med).abs();
-        }
-        Ok(MAD_TO_STD * median_in_place(&mut vals))
+        let vals: Vec<f64> = selected.iter().map(|&i| self.flux[i]).collect();
+        mad_std(&vals).ok_or(SpectrumError::InsufficientChannels(
+            "MAD noise estimation requires at least one unmasked channel",
+        ))
     }
 
     /// Computes the signed integrated flux $\sum_{i} f_{i} \Delta x_{i}$ over all unmasked
@@ -1474,44 +1477,12 @@ pub struct Measurement {
     pub uncertainty: Option<f64>,
 }
 
-#[derive(Default)]
-struct CompensatedSum {
-    sum: f64,
-    correction: f64,
-}
-
-impl CompensatedSum {
-    fn add(&mut self, value: f64) {
-        let next = self.sum + value;
-        self.correction += if self.sum.abs() >= value.abs() {
-            (self.sum - next) + value
-        } else {
-            (value - next) + self.sum
-        };
-        self.sum = next;
-    }
-
-    fn total(self) -> f64 {
-        self.sum + self.correction
-    }
-}
-
 #[expect(
     clippy::cast_precision_loss,
     reason = "bounded channel index or spectrum length"
 )]
 const fn usize_to_f64(value: usize) -> f64 {
     value as f64
-}
-
-fn median_in_place(values: &mut [f64]) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        values[mid - 1].midpoint(values[mid])
-    } else {
-        values[mid]
-    }
 }
 
 fn fit_polynomial_baseline(
@@ -1535,7 +1506,7 @@ fn fit_polynomial_baseline(
         .as_ref()
         .is_some_and(|u| selected.iter().all(|&i| u[i] > 0.0));
 
-    let mut ata = vec![0.0; m * m];
+    let mut ata = RMatrix::zeros((m, m));
     let mut aty = vec![0.0; m];
     let mut powers = vec![1.0; m];
 
@@ -1555,75 +1526,30 @@ fn fit_polynomial_baseline(
         for r in 0..m {
             aty[r] += powers[r] * wy;
             for c in r..m {
-                ata[r * m + c] += w * powers[r] * powers[c];
+                ata[[r, c]] += w * powers[r] * powers[c];
             }
         }
     }
     for r in 0..m {
         for c in 0..r {
-            ata[r * m + c] = ata[c * m + r];
+            ata[[r, c]] = ata[[c, r]];
         }
     }
 
-    let coeffs = solve_small_linear_system(&mut ata, &mut aty, m).ok_or(
-        SpectrumError::InsufficientChannels(
+    if !solve_linear(&mut ata, &mut aty) {
+        return Err(SpectrumError::InsufficientChannels(
             "singular normal matrix during polynomial baseline fit",
-        ),
-    )?;
+        ));
+    }
 
     Ok(x.mapv(|xi| {
         let u = (xi - center) / half_span;
         let mut acc = 0.0_f64;
-        for &c in coeffs.iter().rev() {
+        for &c in aty.iter().rev() {
             acc = acc.mul_add(u, c);
         }
         acc
     }))
-}
-
-fn solve_small_linear_system(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>> {
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut pivot_abs = a[col * n + col].abs();
-        for row in (col + 1)..n {
-            let cand = a[row * n + col].abs();
-            if cand > pivot_abs {
-                pivot_abs = cand;
-                pivot_row = row;
-            }
-        }
-        if !pivot_abs.is_finite() || pivot_abs <= 1e-15 {
-            return None;
-        }
-        if pivot_row != col {
-            for k in col..n {
-                a.swap(col * n + k, pivot_row * n + k);
-            }
-            b.swap(col, pivot_row);
-        }
-
-        let pivot = a[col * n + col];
-        for row in (col + 1)..n {
-            let factor = a[row * n + col] / pivot;
-            if factor == 0.0 {
-                continue;
-            }
-            for k in (col + 1)..n {
-                a[row * n + k] -= factor * a[col * n + k];
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-
-    let mut x = vec![0.0; n];
-    for row in (0..n).rev() {
-        let mut rhs = b[row];
-        for k in (row + 1)..n {
-            rhs -= a[row * n + k] * x[k];
-        }
-        x[row] = rhs / a[row * n + row];
-    }
-    Some(x)
 }
 
 /// Handling of output bins that extend beyond the input spectral coverage during resampling.

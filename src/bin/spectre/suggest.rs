@@ -1,33 +1,4 @@
-pub fn closest_matches<'a>(
-    query: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-    limit: usize,
-) -> Vec<&'a str> {
-    if query.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    let query_lower = query.to_ascii_lowercase();
-    let max_distance = (query_lower.len() / 2).max(2);
-
-    let mut scored: Vec<(usize, &str)> = candidates
-        .into_iter()
-        .filter_map(|candidate| {
-            let cand_lower = candidate.to_ascii_lowercase();
-            let dist = levenshtein(&query_lower, &cand_lower);
-            (dist <= max_distance || cand_lower.contains(&query_lower)).then_some((dist, candidate))
-        })
-        .collect();
-
-    scored.sort_by(|(dist_a, name_a), (dist_b, name_b)| {
-        dist_a.cmp(dist_b).then_with(|| name_a.cmp(name_b))
-    });
-    scored.dedup_by(|(_, a), (_, b)| a == b);
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, name)| name)
-        .collect()
-}
+pub use planetes_ext::text::closest_matches;
 
 pub fn format_did_you_mean(matches: &[&str]) -> Option<String> {
     if matches.is_empty() {
@@ -35,25 +6,6 @@ pub fn format_did_you_mean(matches: &[&str]) -> Option<String> {
     } else {
         Some(format!("did you mean: {}?", matches.join(", ")))
     }
-}
-
-fn levenshtein(left: &str, right: &str) -> usize {
-    let left_bytes = left.as_bytes();
-    let right_bytes = right.as_bytes();
-    let mut prev: Vec<usize> = (0..=right_bytes.len()).collect();
-    let mut curr = vec![0; right_bytes.len() + 1];
-
-    for (i, &lb) in left_bytes.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &rb) in right_bytes.iter().enumerate() {
-            let cost = usize::from(lb != rb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
-        }
-        prev.copy_from_slice(&curr);
-    }
-    prev[right_bytes.len()]
 }
 
 #[cfg(test)]
