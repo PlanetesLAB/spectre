@@ -412,7 +412,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use planetes_ext::types::{RTensor, RVector};
+    use planetes_ext::types::{BTensor, RTensor, RVector};
 
     use super::Map2D;
     use crate::beam::FitsBeam;
@@ -431,7 +431,7 @@ mod tests {
         ))
     }
 
-    fn build_synthetic_alma_disk_cube() -> (SpectralCube, Vec<bool>) {
+    fn build_synthetic_alma_disk_cube() -> (SpectralCube, BTensor) {
         let (n_spec, ny, nx) = (41_usize, 25_usize, 25_usize);
         let rest_hz = 230.538e9;
         let rest = SpectralCoord::from_hz(rest_hz).unwrap();
@@ -470,7 +470,7 @@ mod tests {
         let cx = 12.0_f64;
         let sigma_v = 0.6_f64;
         let mut data = RTensor::zeros((n_spec, ny, nx));
-        let mut disk_mask_3d = vec![false; n_spec * ny * nx];
+        let mut disk_mask_3d = BTensor::from_elem((n_spec, ny, nx), false);
 
         for y in 0..ny {
             let dy = f64::from(u32::try_from(y).unwrap()) - cy;
@@ -484,7 +484,7 @@ mod tests {
                         let val = 0.1 * (-0.5 * ((v - v0) / sigma_v).powi(2)).exp();
                         data[[k, y, x]] = val;
                         if (v - v0).abs() <= 3.0 {
-                            disk_mask_3d[(k * ny + y) * nx + x] = true;
+                            disk_mask_3d[[k, y, x]] = true;
                         }
                     }
                 }

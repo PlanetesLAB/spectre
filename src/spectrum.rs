@@ -5,7 +5,7 @@ use codata::SPEED_OF_LIGHT_IN_VACUUM;
 use planetes_ext::arrays::CompensatedSum;
 use planetes_ext::arrays::{mad_std, median_in_place};
 use planetes_ext::linalg::solve_linear;
-use planetes_ext::types::{RMatrix, RVector};
+use planetes_ext::types::{BVector, RMatrix, RVector};
 use thiserror::Error;
 
 use crate::constants::SIGMA_TO_FWHM;
@@ -702,7 +702,7 @@ pub struct Spectrum {
     flux: RVector,
     flux_unit: FluxUnit,
     uncertainty: Option<RVector>,
-    mask: Option<Vec<bool>>,
+    mask: Option<BVector>,
 }
 
 impl Spectrum {
@@ -758,7 +758,7 @@ impl Spectrum {
     ///
     /// # Errors
     /// Returns [`SpectrumError::LengthMismatch`] if `mask.len() != self.len()`.
-    pub fn with_mask(mut self, mask: Vec<bool>) -> Result<Self, SpectrumError> {
+    pub fn with_mask(mut self, mask: BVector) -> Result<Self, SpectrumError> {
         if mask.len() != self.len() {
             return Err(SpectrumError::LengthMismatch {
                 field: "mask",
@@ -796,8 +796,8 @@ impl Spectrum {
 
     /// Optional boolean mask (`true` = masked / excluded channel).
     #[must_use]
-    pub fn mask(&self) -> Option<&[bool]> {
-        self.mask.as_deref()
+    pub const fn mask(&self) -> Option<&BVector> {
+        self.mask.as_ref()
     }
 
     /// Returns whether channel `idx` is excluded (either explicitly masked or non-finite flux).
@@ -854,7 +854,7 @@ impl Spectrum {
         let mask = self
             .mask
             .as_ref()
-            .map(|m| m.iter().rev().copied().collect());
+            .map(|m| BVector::from_shape_fn(n, |i| m[n - 1 - i]));
         Self {
             spectral_axis: self.spectral_axis.reversed(),
             flux,
@@ -897,7 +897,7 @@ impl Spectrum {
         let mask = self
             .mask
             .as_ref()
-            .map(|m| indices.iter().map(|&i| m[i]).collect());
+            .map(|m| BVector::from_shape_fn(indices.len(), |k| m[indices[k]]));
 
         Ok(Self {
             spectral_axis,
@@ -1448,7 +1448,7 @@ impl Spectrum {
         let mask = self
             .mask
             .as_ref()
-            .map(|m| m.iter().rev().copied().collect());
+            .map(|m| BVector::from_shape_fn(n, |i| m[n - 1 - i]));
         Self {
             spectral_axis: self.spectral_axis.reversed(),
             flux,
@@ -1778,7 +1778,7 @@ fn assemble_stitched_spectrum(
         spec = spec.with_uncertainty(RVector::from_vec(uncs))?;
     }
     if any_masked {
-        spec = spec.with_mask(masks)?;
+        spec = spec.with_mask(BVector::from_vec(masks))?;
     }
     Ok(spec)
 }
@@ -1876,7 +1876,7 @@ fn resample_ascending(
         spec = spec.with_uncertainty(RVector::from_vec(out_unc))?;
     }
     if any_masked {
-        spec = spec.with_mask(out_mask)?;
+        spec = spec.with_mask(BVector::from_vec(out_mask))?;
     }
     Ok(spec)
 }
@@ -1942,7 +1942,7 @@ fn convolve_gaussian_ascending(
         spec = spec.with_uncertainty(out_unc)?;
     }
     if any_masked {
-        spec = spec.with_mask(out_mask)?;
+        spec = spec.with_mask(BVector::from_vec(out_mask))?;
     }
     Ok(spec)
 }
@@ -2035,7 +2035,7 @@ fn convert_vector(
 
 #[cfg(test)]
 mod tests {
-    use planetes_ext::types::RVector;
+    use planetes_ext::types::{BVector, RVector};
 
     use super::stitch_spectra;
     use super::{
@@ -2169,7 +2169,7 @@ mod tests {
 
         let flux = RVector::from_vec(vec![0.1, 1.5, f64::NAN, 0.2]);
         let sigma = RVector::from_vec(vec![0.02, 0.02, 0.02, 0.02]);
-        let mask = vec![false, false, false, true];
+        let mask = BVector::from_vec(vec![false, false, false, true]);
 
         let spec = Spectrum::new(axis, flux, FluxUnit::JyPerBeam)
             .unwrap()

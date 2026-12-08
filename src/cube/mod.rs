@@ -9,7 +9,7 @@ pub use moments::Map2D;
 use std::ops::Range;
 
 use fitsio::errors::Error as FitsioError;
-use planetes_ext::types::{RMatrix, RTensor, RVector};
+use planetes_ext::types::{BMatrix, BTensor, BVector, RMatrix, RTensor, RVector};
 use thiserror::Error;
 
 use crate::beam::{Angle, Beam, SolidAngle, SurfaceBrightness};
@@ -23,8 +23,12 @@ pub enum CubeError {
     #[error("cube data cannot have any zero-length axis")]
     EmptyCube,
 
-    #[error("mask length ({actual}) does not match cube voxel count ({expected})")]
-    MaskLengthMismatch { expected: usize, actual: usize },
+    #[error("{field} mask shape {actual} does not match expected shape {expected}")]
+    MaskShapeMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
 
     #[error("BEAMS table length ({actual}) does not match spectral channel count ({expected})")]
     BeamCountMismatch { expected: usize, actual: usize },
@@ -297,7 +301,7 @@ pub struct SpectralCube {
     spatial_wcs: SpatialWcs,
     flux_unit: FluxUnit,
     beam: Option<FitsBeam>,
-    mask: Option<Vec<bool>>,
+    mask: Option<BTensor>,
 }
 
 impl SpectralCube {
@@ -354,17 +358,19 @@ impl SpectralCube {
         Ok(self)
     }
 
-    /// Attaches a flattened 3D boolean mask in `(n_spec, ny, nx)` row-major order
+    /// Attaches a 3D boolean mask in `(n_spec, ny, nx)` order
     /// (`true` = masked / excluded voxel).
     ///
     /// # Errors
-    /// Returns [`CubeError::MaskLengthMismatch`] if `mask.len() != n_spec * ny * nx`.
-    pub fn with_mask(mut self, mask: Vec<bool>) -> Result<Self, CubeError> {
-        let expected = self.data.len();
-        if mask.len() != expected {
-            return Err(CubeError::MaskLengthMismatch {
-                expected,
-                actual: mask.len(),
+    /// Returns [`CubeError::MaskShapeMismatch`] if `mask.dim() != self.shape()`.
+    pub fn with_mask(mut self, mask: BTensor) -> Result<Self, CubeError> {
+        let expected = self.shape();
+        let actual = mask.dim();
+        if actual != expected {
+            return Err(CubeError::MaskShapeMismatch {
+                field: "3D",
+                expected: format!("{expected:?}"),
+                actual: format!("{actual:?}"),
             });
         }
         self.mask = Some(mask);
@@ -425,17 +431,16 @@ impl SpectralCube {
         self.beam.as_ref()
     }
 
-    /// Optional flattened `(n_spec, ny, nx)` mask (`true` = masked / excluded).
+    /// Optional `(n_spec, ny, nx)` mask (`true` = masked / excluded).
     #[must_use]
-    pub fn mask(&self) -> Option<&[bool]> {
-        self.mask.as_deref()
+    pub const fn mask(&self) -> Option<&BTensor> {
+        self.mask.as_ref()
     }
 
     /// Returns whether voxel `(k, y, x)` is excluded (explicitly masked or non-finite).
     #[must_use]
     pub fn is_masked(&self, k: usize, y: usize, x: usize) -> bool {
-        let (_, ny, nx) = self.shape();
-        let explicit = self.mask.as_ref().is_some_and(|m| m[(k * ny + y) * nx + x]);
+        let explicit = self.mask.as_ref().is_some_and(|m| m[[k, y, x]]);
         explicit || !self.data[[k, y, x]].is_finite()
     }
 
@@ -483,15 +488,9 @@ impl SpectralCube {
             self.data[[k, y_range.start + dy, x_range.start + dx]]
         });
         let mask = self.mask.as_ref().map(|m| {
-            let mut out = Vec::with_capacity(n_spec * rows * cols);
-            for k in 0..n_spec {
-                for dy in 0..rows {
-                    let y = y_range.start + dy;
-                    let row_base = (k * ny + y) * nx;
-                    out.extend_from_slice(&m[(row_base + x_range.start)..(row_base + x_range.end)]);
-                }
-            }
-            out
+            BTensor::from_shape_fn((n_spec, rows, cols), |(k, dy, dx)| {
+                m[[k, y_range.start + dy, x_range.start + dx]]
+            })
         });
 
         Ok(Self {
@@ -549,15 +548,10 @@ impl SpectralCube {
             None => None,
         };
 
-        let mask = self.mask.as_ref().map(|m| {
-            let plane = ny * nx;
-            let mut out = Vec::with_capacity(new_n * plane);
-            for &k in &indices {
-                let start = k * plane;
-                out.extend_from_slice(&m[start..(start + plane)]);
-            }
-            out
-        });
+        let mask = self
+            .mask
+            .as_ref()
+            .map(|m| BTensor::from_shape_fn((new_n, ny, nx), |(i, y, x)| m[[indices[i], y, x]]));
 
         Ok(Self {
             data,
@@ -569,26 +563,26 @@ impl SpectralCube {
         })
     }
 
-    /// Combines an exclusion mask (`true` = exclude) of length `n_spec * ny * nx`
-    /// in `(n_spec, ny, nx)` row-major order with any existing mask on `self`.
+    /// Combines an exclusion mask (`true` = exclude) of shape `(n_spec, ny, nx)`
+    /// with any existing mask on `self`.
     ///
     /// # Errors
-    /// Returns [`CubeError::MaskLengthMismatch`] if `exclude.len() != self.data().len()`.
-    pub fn with_excluded_mask_3d(&self, exclude: &[bool]) -> Result<Self, CubeError> {
-        let expected = self.data.len();
-        if exclude.len() != expected {
-            return Err(CubeError::MaskLengthMismatch {
-                expected,
-                actual: exclude.len(),
+    /// Returns [`CubeError::MaskShapeMismatch`] if `exclude.dim() != self.shape()`.
+    pub fn with_excluded_mask_3d(&self, exclude: &BTensor) -> Result<Self, CubeError> {
+        let expected = self.shape();
+        let actual = exclude.dim();
+        if actual != expected {
+            return Err(CubeError::MaskShapeMismatch {
+                field: "3D",
+                expected: format!("{expected:?}"),
+                actual: format!("{actual:?}"),
             });
         }
         let combined = match &self.mask {
-            Some(existing) => existing
-                .iter()
-                .zip(exclude)
-                .map(|(&a, &b)| a || b)
-                .collect(),
-            None => exclude.to_vec(),
+            Some(existing) => {
+                BTensor::from_shape_fn(expected, |idx| existing[idx] || exclude[idx])
+            }
+            None => exclude.clone(),
         };
         let mut out = self.clone();
         out.mask = Some(combined);
@@ -596,43 +590,41 @@ impl SpectralCube {
     }
 
     /// Combines an inclusion mask (`true` = keep, e.g. a Keplerian emission mask) of
-    /// length `n_spec * ny * nx` in `(n_spec, ny, nx)` row-major order with any existing mask.
+    /// shape `(n_spec, ny, nx)` with any existing mask.
     ///
     /// # Errors
-    /// Returns [`CubeError::MaskLengthMismatch`] if `include.len() != self.data().len()`.
-    pub fn with_included_mask_3d(&self, include: &[bool]) -> Result<Self, CubeError> {
-        let expected = self.data.len();
-        if include.len() != expected {
-            return Err(CubeError::MaskLengthMismatch {
-                expected,
-                actual: include.len(),
+    /// Returns [`CubeError::MaskShapeMismatch`] if `include.dim() != self.shape()`.
+    pub fn with_included_mask_3d(&self, include: &BTensor) -> Result<Self, CubeError> {
+        let expected = self.shape();
+        let actual = include.dim();
+        if actual != expected {
+            return Err(CubeError::MaskShapeMismatch {
+                field: "3D",
+                expected: format!("{expected:?}"),
+                actual: format!("{actual:?}"),
             });
         }
-        let exclude: Vec<bool> = include.iter().map(|&keep| !keep).collect();
+        let exclude = include.mapv(|keep| !keep);
         self.with_excluded_mask_3d(&exclude)
     }
 
-    /// Combines a 2D spatial inclusion mask (`true` = keep pixel) of length `ny * nx`
-    /// in `(ny, nx)` row-major order across every channel.
+    /// Combines a 2D spatial inclusion mask (`true` = keep pixel) of shape `(ny, nx)`
+    /// across every channel.
     ///
     /// # Errors
-    /// Returns [`CubeError::MaskLengthMismatch`] if `include_2d.len() != ny * nx`.
-    pub fn with_spatial_mask(&self, include_2d: &[bool]) -> Result<Self, CubeError> {
-        let (n_spec, ny, nx) = self.shape();
-        let plane = ny * nx;
-        if include_2d.len() != plane {
-            return Err(CubeError::MaskLengthMismatch {
-                expected: plane,
-                actual: include_2d.len(),
+    /// Returns [`CubeError::MaskShapeMismatch`] if `include_2d.dim() != (ny, nx)`.
+    pub fn with_spatial_mask(&self, include_2d: &BMatrix) -> Result<Self, CubeError> {
+        let shape = self.shape();
+        let expected = (shape.1, shape.2);
+        let actual = include_2d.dim();
+        if actual != expected {
+            return Err(CubeError::MaskShapeMismatch {
+                field: "2D spatial",
+                expected: format!("{expected:?}"),
+                actual: format!("{actual:?}"),
             });
         }
-        let mut exclude = vec![false; n_spec * plane];
-        for k in 0..n_spec {
-            let base = k * plane;
-            for p in 0..plane {
-                exclude[base + p] = !include_2d[p];
-            }
-        }
+        let exclude = BTensor::from_shape_fn(shape, |(_, y, x)| !include_2d[[y, x]]);
         self.with_excluded_mask_3d(&exclude)
     }
 
@@ -640,23 +632,19 @@ impl SpectralCube {
     /// across all spatial pixels.
     ///
     /// # Errors
-    /// Returns [`CubeError::MaskLengthMismatch`] if `include_1d.len() != n_spec`.
-    pub fn with_channel_mask(&self, include_1d: &[bool]) -> Result<Self, CubeError> {
-        let (n_spec, ny, nx) = self.shape();
-        if include_1d.len() != n_spec {
-            return Err(CubeError::MaskLengthMismatch {
-                expected: n_spec,
-                actual: include_1d.len(),
+    /// Returns [`CubeError::MaskShapeMismatch`] if `include_1d.len() != n_spec`.
+    pub fn with_channel_mask(&self, include_1d: &BVector) -> Result<Self, CubeError> {
+        let shape = self.shape();
+        let expected = shape.0;
+        let actual = include_1d.len();
+        if actual != expected {
+            return Err(CubeError::MaskShapeMismatch {
+                field: "1D channel",
+                expected: format!("{expected}"),
+                actual: format!("{actual}"),
             });
         }
-        let plane = ny * nx;
-        let mut exclude = vec![false; n_spec * plane];
-        for (k, &keep) in include_1d.iter().enumerate() {
-            if !keep {
-                let base = k * plane;
-                exclude[base..(base + plane)].fill(true);
-            }
-        }
+        let exclude = BTensor::from_shape_fn(shape, |(k, _, _)| !include_1d[k]);
         self.with_excluded_mask_3d(&exclude)
     }
 
@@ -664,17 +652,9 @@ impl SpectralCube {
     /// combining with any existing mask on `self`.
     #[must_use]
     pub fn with_threshold_mask(&self, min_value: f64) -> Self {
-        let (n_spec, ny, nx) = self.shape();
-        let mut mask = vec![false; n_spec * ny * nx];
-        for k in 0..n_spec {
-            for y in 0..ny {
-                for x in 0..nx {
-                    let val = self.data[[k, y, x]];
-                    let idx = (k * ny + y) * nx + x;
-                    mask[idx] = self.is_masked(k, y, x) || val < min_value;
-                }
-            }
-        }
+        let shape = self.shape();
+        let mask =
+            BTensor::from_shape_fn(shape, |(k, y, x)| self.is_masked(k, y, x) || self.data[[k, y, x]] < min_value);
         let mut out = self.clone();
         out.mask = Some(mask);
         out
@@ -745,7 +725,7 @@ impl SpectralCube {
 
         let mut spec = Spectrum::new(self.spectral_axis.clone(), flux, out_unit)?;
         if any_masked {
-            spec = spec.with_mask(mask)?;
+            spec = spec.with_mask(BVector::from_vec(mask))?;
         }
         Ok(spec)
     }
@@ -1052,7 +1032,7 @@ pub(crate) const fn usize_to_f64(value: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use planetes_ext::types::{RTensor, RVector};
+    use planetes_ext::types::{BMatrix, BTensor, BVector, RTensor, RVector};
 
     use super::{SpatialWcs, SpectralCube};
     use super::SpectrumAggregation;
@@ -1089,16 +1069,17 @@ mod tests {
         .unwrap();
 
         // Spatial mask keeps only the central 2x2 pixels (4 pixels); channel mask drops channel 2.
-        let mut spatial = vec![false; ny * nx];
+        let mut spatial = BMatrix::from_elem((ny, nx), false);
         for y in 1..3 {
             for x in 1..3 {
-                spatial[y * nx + x] = true;
+                spatial[[y, x]] = true;
             }
         }
+        let channel_mask = BVector::from_vec(vec![true, true, false]);
         let masked = cube
             .with_spatial_mask(&spatial)
             .unwrap()
-            .with_channel_mask(&[true, true, false])
+            .with_channel_mask(&channel_mask)
             .unwrap();
 
         let sum_spec = masked.extract_spectrum(SpectrumAggregation::Sum).unwrap();
@@ -1121,8 +1102,8 @@ mod tests {
         assert!(jy_spec.is_masked(2));
 
         // 3D inclusion mask (Keplerian-style) + threshold mask composition.
-        let mut kep_include = vec![false; n_spec * ny * nx];
-        kep_include[ny * nx + nx + 1] = true; // only (k=1, y=1, x=1)
+        let mut kep_include = BTensor::from_elem((n_spec, ny, nx), false);
+        kep_include[[1, 1, 1]] = true;
         let kep_cube = cube
             .with_included_mask_3d(&kep_include)
             .unwrap()
