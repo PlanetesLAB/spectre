@@ -17,6 +17,7 @@ tokio = { version = "1.54.1", features = ["rt"], optional = true }
 url = { version = "2.5.9", optional = true }
 
 [features]
+default = ["fitsio-src"]
 # The spectre binary and its network query dependencies.
 cli = ["dep:clap", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio", "dep:url"]
 # Build and statically link bundled cfitsio from source instead of using a system library.

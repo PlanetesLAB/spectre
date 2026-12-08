@@ -27,7 +27,7 @@ First stable release of `spectre`, covering spectroscopic database readers, an o
   - `SpatialAxisUnit::{Deg, Arcsec, Au}`, `SpatialWcs`, and `SpectralCube` in canonical `(n_spec, ny, nx)` `RTensor` layout with 3D and single-Stokes 4D FITS I/O, spatial cutouts, and spectral slabs.
   - Typed ndarray mask composition (`BTensor` 3D inclusion/exclusion masks, `BMatrix` spatial masks, `BVector` channel masks, threshold masks), 1D spectrum extraction (`SpectrumAggregation::{Sum, Mean, IntegratedFlux}`), and 2D Gaussian beam matching (`convolve_to_beam`, `convolve_to_common_beam`, `convolve_raw_with_beam`).
   - Masked moment and peak maps (`Map2D` with 2D FITS I/O, `moment0`, `moment1`, `moment2_variance`, `linewidth_sigma`, `linewidth_fwhm`, `peak_intensity`, `peak_coordinate`).
-- **Build feature (`fitsio-src`):** Optional pass-through feature to build and statically link bundled `cfitsio` from source.
+- **Build feature (`fitsio-src`):** Enabled by default (`default = ["fitsio-src"]`) to build and statically link bundled `cfitsio` from source (use `default-features = false` to link against a system `cfitsio`).
 
 ### Changed
 
