@@ -19,7 +19,7 @@ pub enum Quantity {
 /// One measured sample, in the published units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
-    /// Wavenumber in cm⁻¹.
+    /// Wavenumber in $\mathrm{cm}^{-1}$.
     pub wavenumber_cm_inv: f64,
     /// Dimensionless value of the spectrum's quantity.
     pub value: f64,

@@ -18,21 +18,22 @@ pub struct Transition {
     pub molecule_id: u8,
     /// Isotopologue number within this molecule (`0`, `A`, and `B` encode 10, 11, and 12).
     pub isotopologue_id: u8,
-    /// Vacuum wavenumber (cm⁻¹).
+    /// Vacuum wavenumber in $\mathrm{cm}^{-1}$.
     pub wavenumber_cm_inv: f64,
-    /// Integrated line strength at 296 K in cm⁻¹/(molecule cm⁻²), with HITRAN's
+    /// Integrated line strength at $296\ \mathrm{K}$ in
+    /// $\mathrm{cm}^{-1} / (\mathrm{molecule}\ \mathrm{cm}^{-2})$, with HITRAN's
     /// terrestrial isotopic abundance weighting.
     pub line_strength: f64,
-    /// Einstein A coefficient (s⁻¹).
+    /// Einstein $A$ coefficient in $\mathrm{s}^{-1}$.
     pub einstein_a: f64,
-    /// Air-broadened Lorentzian half-width at 296 K (cm⁻¹ atm⁻¹).
+    /// Air-broadened Lorentzian half-width at $296\ \mathrm{K}$ in $\mathrm{cm}^{-1}\ \mathrm{atm}^{-1}$.
     pub gamma_air: f64,
-    /// Self-broadened Lorentzian half-width at 296 K (cm⁻¹ atm⁻¹).
+    /// Self-broadened Lorentzian half-width at $296\ \mathrm{K}$ in $\mathrm{cm}^{-1}\ \mathrm{atm}^{-1}$.
     pub gamma_self: f64,
     pub lower_energy: Energy,
     /// Temperature exponent for air broadening.
     pub n_air: f64,
-    /// Air pressure shift at 296 K (cm⁻¹ atm⁻¹).
+    /// Air pressure shift at $296\ \mathrm{K}$ in $\mathrm{cm}^{-1}\ \mathrm{atm}^{-1}$.
     pub delta_air: f64,
     /// Global upper-state quantum labels, including catalog padding.
     pub global_upper: String,

@@ -48,13 +48,13 @@ pub struct RadTransition {
     pub up: usize,
     /// Lower level ID
     pub low: usize,
-    /// Einstein A coefficient (s^-1)
+    /// Einstein $A$ coefficient in $\mathrm{s}^{-1}$.
     pub einst_a: f64,
-    /// Rest frequency (GHz), derived from the level-energy difference if omitted.
+    /// Rest frequency in $\mathrm{GHz}$, derived from the level-energy difference if omitted.
     pub freq: f64,
     /// Whether the file supplied the frequency explicitly.
     pub frequency_is_tabulated: bool,
-    /// Upper-level energy (K), taken from the levels table if omitted.
+    /// Upper-level energy in $\mathrm{K}$, taken from the levels table if omitted.
     pub energy: f64,
 }
 

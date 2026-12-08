@@ -47,8 +47,8 @@ pub struct CatalogLine {
     /// Estimated or experimental uncertainty, in [`Self::frequency_unit`].
     pub frequency_uncertainty: f64,
     pub frequency_unit: FrequencyUnit,
-    /// Raw `LGINT` field. Usually log10 of the integrated intensity at 300 K
-    /// in nm² MHz. Check the entry metadata for CDMS line-strength catalogs.
+    /// Raw `LGINT` field, usually $\log_{10}$ of the integrated intensity at $300\ \mathrm{K}$
+    /// in $\mathrm{nm}^{2}\ \mathrm{MHz}$. Check the entry metadata for CDMS line-strength catalogs.
     pub lgint: f64,
     /// Degrees of freedom for the rotational partition function.
     pub degrees_of_freedom: u8,

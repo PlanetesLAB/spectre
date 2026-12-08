@@ -19,6 +19,8 @@ url = { version = "2.5.9", optional = true }
 [features]
 # The spectre binary and its network query dependencies.
 cli = ["dep:clap", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio", "dep:url"]
+# Build and statically link bundled cfitsio from source instead of using a system library.
+fitsio-src = ["fitsio/fitsio-src"]
 
 [[bin]]
 name = "spectre"
