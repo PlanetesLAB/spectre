@@ -320,7 +320,7 @@ pub(crate) fn embed_kernel_centered(
     }
 }
 
-const fn wrap_shifted(index: usize, center: usize, len: usize) -> usize {
+pub(crate) const fn wrap_shifted(index: usize, center: usize, len: usize) -> usize {
     if index >= center {
         (index - center) % len
     } else {

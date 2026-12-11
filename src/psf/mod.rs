@@ -1,7 +1,9 @@
-//! Tabulated two-dimensional point-spread functions (PSFs), FITS I/O, and 2D FFT convolution.
+//! Tabulated two-dimensional point-spread functions (PSFs), FITS I/O, 2D FFT convolution,
+//! and regularized Fourier PSF resolution matching.
 
 mod fft;
 mod fits;
+mod matching;
 
 use fitsio::errors::Error as FitsioError;
 use planetes_ext::types::RMatrix;
@@ -13,6 +15,8 @@ use crate::beam::{Angle, Beam, SolidAngle};
 pub use fft::ConvolveOptions;
 pub use fft::convolve_fft;
 pub use fft::{BoundaryMode, NanTreatment};
+pub use matching::FourierWindow;
+pub use matching::{MatchingOptions, MatchingQuality};
 
 /// Errors returned when constructing or operating on a tabulated 2D [`Psf`] or running
 /// 2D FFT convolution.
