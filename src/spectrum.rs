@@ -2,6 +2,7 @@
 //! and line measurements.
 
 mod frames;
+mod lsf;
 mod refraction;
 
 use codata::SPEED_OF_LIGHT_IN_VACUUM;
@@ -19,6 +20,8 @@ pub use frames::{
     barycentric_to_lsrk_velocity_mps, frame_velocity_offset_mps,
     topocentric_to_barycentric_velocity_mps,
 };
+pub use lsf::LsfAxis;
+pub use lsf::TabulatedLsf;
 pub use refraction::AirRefraction;
 pub use refraction::{air_refractive_index, air_to_vacuum_wavelength, vacuum_to_air_wavelength};
 
