@@ -1,6 +1,7 @@
 //! One-dimensional spectra, spectral axes, Doppler conversions, resampling, smoothing,
 //! and line measurements.
 
+mod echelle;
 mod frames;
 mod lsf;
 mod refraction;
@@ -14,6 +15,9 @@ use thiserror::Error;
 
 use crate::constants::SIGMA_TO_FWHM;
 
+pub use echelle::EchelleMergeOptions;
+pub use echelle::MergeWeighting;
+pub use echelle::merge_echelle_orders;
 pub use frames::VelocityFrame;
 pub use frames::{Observatory, SkyCoord};
 pub use frames::{
