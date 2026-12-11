@@ -10,9 +10,10 @@ use url::Url;
 use spectre::database::hitran;
 use spectre::database::hitran::Transition;
 
-use crate::args::nonnegative_range;
 use crate::args::HitranArgs;
 use crate::args::OutputFormat;
+use crate::args::nonnegative_range;
+use crate::cache::CacheConfig;
 use crate::format::{Column, Table};
 use crate::http::HttpClient;
 use crate::suggest::{closest_matches, format_did_you_mean};
@@ -46,6 +47,7 @@ struct LoadedHitran {
 pub fn run(
     args: &HitranArgs,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let range = nonnegative_range(args.min, args.max, "wavenumber")?;
@@ -55,7 +57,7 @@ pub fn run(
         return Err("expected a finite, nonnegative --min-intensity value".into());
     }
 
-    let loaded = load_source(args)?;
+    let loaded = load_source(args, cache)?;
     build_table(
         loaded.provenance,
         loaded.note,
@@ -92,9 +94,9 @@ fn looks_like_path(text: &str) -> bool {
         || text.starts_with('.')
         || text.contains('/')
         || text.contains('\\')
-        || Path::new(text).extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("par") || ext.eq_ignore_ascii_case("txt")
-        })
+        || Path::new(text)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("par") || ext.eq_ignore_ascii_case("txt"))
 }
 
 fn is_global_id_list(text: &str) -> bool {
@@ -118,13 +120,11 @@ fn is_formula_query(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'(' | b')'))
 }
 
-fn load_source(args: &HitranArgs) -> Result<LoadedHitran, Box<dyn Error>> {
+fn load_source(args: &HitranArgs, cache: &CacheConfig) -> Result<LoadedHitran, Box<dyn Error>> {
     match resolve_source(&args.source)? {
         HitranSource::Local(path) => {
             if args.save.is_some() {
-                return Err(
-                    "--save is only supported when downloading from HITRANonline".into(),
-                );
+                return Err("--save is only supported when downloading from HITRANonline".into());
             }
             let provenance = format!("HITRAN ({})", path.display());
             let transitions = hitran::read_path(&path)?;
@@ -141,7 +141,7 @@ fn load_source(args: &HitranArgs) -> Result<LoadedHitran, Box<dyn Error>> {
                         .into(),
                 );
             };
-            let client = HttpClient::new()?;
+            let client = HttpClient::with_cache(cache.clone())?;
             let (iso_ids, note) = match remote {
                 HitranSource::GlobalIds(ids) => (ids, None),
                 HitranSource::MolIso { mol, iso } => resolve_mol_iso(&client, mol, iso)?,
@@ -156,8 +156,8 @@ fn load_source(args: &HitranArgs) -> Result<LoadedHitran, Box<dyn Error>> {
                 }
                 Err(error) => return Err(error.into()),
             };
-            let transitions = hitran::read(bytes.as_slice())
-                .map_err(|error| format!("{url}: {error}"))?;
+            let transitions =
+                hitran::read(bytes.as_slice()).map_err(|error| format!("{url}: {error}"))?;
             if let Some(path) = &args.save {
                 fs::write(path, &bytes)?;
             }
@@ -209,7 +209,12 @@ fn resolve_mol_iso(
     let same_mol: Vec<String> = entries
         .iter()
         .filter(|entry| entry.molecule_id == mol)
-        .map(|entry| format!("{}:{} ({})", entry.molecule_id, entry.local_id, entry.iso_formula))
+        .map(|entry| {
+            format!(
+                "{}:{} ({})",
+                entry.molecule_id, entry.local_id, entry.iso_formula
+            )
+        })
         .take(5)
         .collect();
     if !same_mol.is_empty() {
@@ -583,7 +588,13 @@ mod tests {
             save: None,
         };
         let mut output = Vec::new();
-        run(&args, OutputFormat::Tsv, &mut output).unwrap();
+        run(
+            &args,
+            OutputFormat::Tsv,
+            &crate::cache::CacheConfig::disabled(),
+            &mut output,
+        )
+        .unwrap();
         fs::remove_file(&path).unwrap();
 
         let text = String::from_utf8(output).unwrap();

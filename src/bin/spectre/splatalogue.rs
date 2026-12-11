@@ -8,6 +8,7 @@ use url::Url;
 use crate::args::OutputFormat;
 use crate::args::SplatalogueArgs;
 use crate::args::nonnegative_range;
+use crate::cache::CacheConfig;
 use crate::format::{Column, Table};
 use crate::http::HttpClient;
 use crate::suggest::{closest_matches, format_did_you_mean};
@@ -77,6 +78,7 @@ struct EnvelopeHeaders {
 pub fn run(
     args: &SplatalogueArgs,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let _range = nonnegative_range(Some(args.min), Some(args.max), "frequency")?;
@@ -95,7 +97,7 @@ pub fn run(
     let linelists = parse_linelists(&args.linelist)?;
     let request_body = build_request_body(args, &species_ids, &linelists)?;
     let url = Url::parse(SPLATALOGUE_URL)?;
-    let bytes = HttpClient::new()?.post_json_bytes(&url, request_body)?;
+    let bytes = HttpClient::with_cache(cache.clone())?.post_json_bytes(&url, request_body)?;
     let rows = parse_response(&bytes)?;
 
     let provenance = format!(

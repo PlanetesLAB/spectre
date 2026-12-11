@@ -1,12 +1,14 @@
 use std::io;
 use std::time::Duration;
 
-use reqwest::{Client, StatusCode};
 use reqwest::redirect::Policy;
 use reqwest::retry;
+use reqwest::{Client, StatusCode};
 use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
+
+use crate::cache::CacheConfig;
 
 #[derive(Debug, Error)]
 pub enum HttpError {
@@ -45,10 +47,11 @@ impl HttpError {
 pub struct HttpClient {
     runtime: Runtime,
     client: Client,
+    cache: CacheConfig,
 }
 
 impl HttpClient {
-    pub fn new() -> Result<Self, HttpError> {
+    pub fn with_cache(cache: CacheConfig) -> Result<Self, HttpError> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let client = Client::builder()
             .user_agent(concat!("spectre/", env!("CARGO_PKG_VERSION")))
@@ -57,11 +60,18 @@ impl HttpClient {
             .redirect(Policy::none())
             .retry(retry::never())
             .build()?;
-        Ok(Self { runtime, client })
+        Ok(Self {
+            runtime,
+            client,
+            cache,
+        })
     }
 
     pub fn get_bytes(&self, url: &Url) -> Result<Vec<u8>, HttpError> {
-        self.runtime.block_on(async {
+        if let Some(cached) = self.cache.read("GET", url, &[]) {
+            return Ok(cached);
+        }
+        let bytes = self.runtime.block_on(async {
             let response = self.client.get(url.clone()).send().await?;
             if !response.status().is_success() {
                 return Err(HttpError::Status {
@@ -70,11 +80,17 @@ impl HttpClient {
                 });
             }
             Ok(response.bytes().await?.to_vec())
-        })
+        })?;
+        self.cache.write("GET", url, &[], &bytes);
+        Ok(bytes)
     }
 
     pub fn post_json_bytes(&self, url: &Url, body: Vec<u8>) -> Result<Vec<u8>, HttpError> {
-        self.runtime.block_on(async {
+        if let Some(cached) = self.cache.read("POST", url, &body) {
+            return Ok(cached);
+        }
+        let cache_body = body.clone();
+        let bytes = self.runtime.block_on(async {
             let response = self
                 .client
                 .post(url.clone())
@@ -89,13 +105,18 @@ impl HttpClient {
                 });
             }
             Ok(response.bytes().await?.to_vec())
-        })
+        })?;
+        self.cache.write("POST", url, &cache_body, &bytes);
+        Ok(bytes)
     }
 
     /// Reads a response body while accepting the exact 1-byte-per-line EOF
     /// deficit produced when a server reports a CRLF Content-Length for an LF body.
     pub fn get_bytes_allowing_lf_deficit(&self, url: &Url) -> Result<Vec<u8>, HttpError> {
-        self.runtime.block_on(async {
+        if let Some(cached) = self.cache.read("GET", url, &[]) {
+            return Ok(cached);
+        }
+        let bytes = self.runtime.block_on(async {
             let mut response = self.client.get(url.clone()).send().await?;
             if !response.status().is_success() {
                 return Err(HttpError::Status {
@@ -124,6 +145,8 @@ impl HttpClient {
                     }
                 }
             }
-        })
+        })?;
+        self.cache.write("GET", url, &[], &bytes);
+        Ok(bytes)
     }
 }

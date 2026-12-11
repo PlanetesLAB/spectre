@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 use spectre::database::cdms;
-use spectre::database::cdms::{CatalogLine, CatalogReport};
 use spectre::database::cdms::FrequencyUnit;
+use spectre::database::cdms::{CatalogLine, CatalogReport};
 use spectre::database::jpl;
 
+use crate::args::OutputFormat;
 use crate::args::nonnegative_range;
 use crate::args::{CdmsArgs, JplArgs};
-use crate::args::OutputFormat;
+use crate::cache::CacheConfig;
 use crate::format::{Column, Table};
 use crate::http::HttpClient;
 use crate::suggest::{closest_matches, format_did_you_mean};
@@ -36,6 +37,7 @@ enum CatSource {
 pub fn run_jpl(
     args: &JplArgs,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let range = nonnegative_range(args.min, args.max, "frequency")?;
@@ -46,7 +48,7 @@ pub fn run_jpl(
             (lines, provenance)
         }
         CatSource::Tag(tag) => {
-            let client = HttpClient::new()?;
+            let client = HttpClient::with_cache(cache.clone())?;
             let url = jpl_tag_url(&tag)?;
             let bytes = match client.get_bytes(&url) {
                 Ok(bytes) => bytes,
@@ -55,8 +57,7 @@ pub fn run_jpl(
                 }
                 Err(error) => return Err(error.into()),
             };
-            let lines =
-                jpl::read(bytes.as_slice()).map_err(|error| format!("{url}: {error}"))?;
+            let lines = jpl::read(bytes.as_slice()).map_err(|error| format!("{url}: {error}"))?;
             (lines, format!("JPL (tag {tag}, {url})"))
         }
     };
@@ -68,14 +69,16 @@ pub fn run_jpl(
 pub fn run_cdms(
     args: &CdmsArgs,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    run_cdms_with_stderr(args, format, writer, &mut io::stderr().lock())
+    run_cdms_with_stderr(args, format, cache, writer, &mut io::stderr().lock())
 }
 
 fn run_cdms_with_stderr(
     args: &CdmsArgs,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -95,7 +98,7 @@ fn run_cdms_with_stderr(
             (lines, provenance)
         }
         CatSource::Tag(tag) => {
-            let (url, bytes) = download_cdms(&tag, unit)?;
+            let (url, bytes) = download_cdms(&tag, unit, cache)?;
             let label = url.as_str();
             let lines = if args.audit {
                 let report = cdms::read_report(bytes.as_slice(), unit)
@@ -103,8 +106,7 @@ fn run_cdms_with_stderr(
                 report_rejections(label, &report, stderr)?;
                 report.lines
             } else {
-                cdms::read(bytes.as_slice(), unit)
-                    .map_err(|error| format!("{label}: {error}"))?
+                cdms::read(bytes.as_slice(), unit).map_err(|error| format!("{label}: {error}"))?
             };
             (lines, format!("CDMS (tag {tag}, {url})"))
         }
@@ -159,8 +161,12 @@ fn cdms_tag_urls(tag: &str, unit: FrequencyUnit) -> Result<Vec<Url>, Box<dyn Err
         .collect()
 }
 
-fn download_cdms(tag: &str, unit: FrequencyUnit) -> Result<(Url, Vec<u8>), Box<dyn Error>> {
-    let client = HttpClient::new()?;
+fn download_cdms(
+    tag: &str,
+    unit: FrequencyUnit,
+    cache: &CacheConfig,
+) -> Result<(Url, Vec<u8>), Box<dyn Error>> {
+    let client = HttpClient::with_cache(cache.clone())?;
     let mut errors = Vec::new();
     let mut saw_not_found = false;
     for url in cdms_tag_urls(tag, unit)? {
@@ -374,8 +380,9 @@ mod tests {
 
     use spectre::database::cdms::FrequencyUnit;
 
-    use crate::args::{CdmsArgs, JplArgs};
     use crate::args::{CatFrequencyUnit, OutputFormat};
+    use crate::args::{CdmsArgs, JplArgs};
+    use crate::cache::CacheConfig;
 
     use super::CatSource;
     use super::{
@@ -440,7 +447,13 @@ mod tests {
             max: Some(210_000.0),
         };
         let mut output = Vec::new();
-        run_jpl(&args, OutputFormat::Tsv, &mut output).unwrap();
+        run_jpl(
+            &args,
+            OutputFormat::Tsv,
+            &CacheConfig::disabled(),
+            &mut output,
+        )
+        .unwrap();
         fs::remove_file(&path).unwrap();
 
         let text = String::from_utf8(output).unwrap();
@@ -473,12 +486,21 @@ mod tests {
         };
         let mut output = Vec::new();
         let mut stderr = Vec::new();
-        run_cdms_with_stderr(&args, OutputFormat::Tsv, &mut output, &mut stderr).unwrap();
+        run_cdms_with_stderr(
+            &args,
+            OutputFormat::Tsv,
+            &CacheConfig::disabled(),
+            &mut output,
+            &mut stderr,
+        )
+        .unwrap();
         fs::remove_file(&path).unwrap();
 
         let out_text = String::from_utf8(output).unwrap();
         assert!(out_text.contains("wavenumber_cm_inv\terr_cm_inv\tfreq_mhz\tlgint"));
-        assert!(out_text.contains("1.0000\t0.0002\t29979.2458\t-5.0000\t3.0000\t***\t-28528\t1407\t"));
+        assert!(
+            out_text.contains("1.0000\t0.0002\t29979.2458\t-5.0000\t3.0000\t***\t-28528\t1407\t")
+        );
 
         let err_text = String::from_utf8(stderr).unwrap();
         assert!(err_text.contains("line 2: invalid FREQ field"));

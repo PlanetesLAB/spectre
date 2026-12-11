@@ -8,6 +8,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use spectre::database::cdms::FrequencyUnit;
 use spectre::database::lida::Quantity;
 
+use crate::cache::DEFAULT_CACHE_TTL_SECS;
+
 #[derive(Debug, Parser)]
 #[command(name = "spectre", version, about = "Query spectroscopic databases")]
 pub struct Cli {
@@ -26,6 +28,22 @@ pub struct QueryArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = OutputFormat::Table, global = true)]
     pub format: OutputFormat,
+
+    /// Disable reading from and writing to the local disk cache.
+    #[arg(long = "no-cache", conflicts_with = "refresh", global = true)]
+    pub no_cache: bool,
+
+    /// Bypass cached entries on read and overwrite the cache with fresh remote responses.
+    #[arg(long, conflicts_with = "no_cache", global = true)]
+    pub refresh: bool,
+
+    /// Cache entry time-to-live in seconds (default 7 days; 0 disables caching).
+    #[arg(long = "cache-ttl", default_value_t = DEFAULT_CACHE_TTL_SECS, global = true)]
+    pub cache_ttl: u64,
+
+    /// Override the local disk cache directory.
+    #[arg(long = "cache-dir", global = true)]
+    pub cache_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     pub source: SourceCommand,
@@ -362,14 +380,7 @@ mod tests {
     #[test]
     fn parses_cdms_and_jpl_queries() {
         let cli = Cli::try_parse_from([
-            "spectre",
-            "query",
-            "jpl",
-            "28001",
-            "--min",
-            "115000",
-            "--max",
-            "116000",
+            "spectre", "query", "jpl", "28001", "--min", "115000", "--max", "116000",
         ])
         .unwrap();
         let Command::Query(query) = cli.command;
@@ -382,13 +393,7 @@ mod tests {
         assert_eq!(jpl.max, Some(116_000.0));
 
         let cli = Cli::try_parse_from([
-            "spectre",
-            "query",
-            "cdms",
-            "28503",
-            "--unit",
-            "cm-1",
-            "--audit",
+            "spectre", "query", "cdms", "28503", "--unit", "cm-1", "--audit",
         ])
         .unwrap();
         let Command::Query(query) = cli.command;
@@ -508,5 +513,40 @@ mod tests {
         assert!(nonnegative_range(Some(-1.0), None, "wavenumber").is_err());
         assert!(nonnegative_range(Some(2000.0), Some(1000.0), "wavenumber").is_err());
         assert!(nonnegative_range(Some(f64::NAN), None, "wavenumber").is_err());
+    }
+
+    #[test]
+    fn parses_global_cache_controls_and_rejects_conflicting_flags() {
+        let cli = Cli::try_parse_from([
+            "spectre",
+            "query",
+            "lamda",
+            "co",
+            "--refresh",
+            "--cache-ttl",
+            "3600",
+            "--cache-dir",
+            "/tmp/spectre-cache",
+        ])
+        .unwrap();
+        let Command::Query(query) = cli.command;
+        assert!(!query.no_cache);
+        assert!(query.refresh);
+        assert_eq!(query.cache_ttl, 3600);
+        assert_eq!(
+            query.cache_dir.as_deref(),
+            Some(Path::new("/tmp/spectre-cache"))
+        );
+
+        let no_cache =
+            Cli::try_parse_from(["spectre", "query", "--no-cache", "jpl", "28001"]).unwrap();
+        let Command::Query(query) = no_cache.command;
+        assert!(query.no_cache);
+        assert!(!query.refresh);
+
+        assert!(
+            Cli::try_parse_from(["spectre", "query", "--no-cache", "--refresh", "lamda", "co"])
+                .is_err()
+        );
     }
 }

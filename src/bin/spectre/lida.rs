@@ -11,9 +11,10 @@ use spectre::database::lida;
 use spectre::database::lida::Quantity;
 use spectre::database::lida::Spectrum;
 
-use crate::args::nonnegative_range;
 use crate::args::LidaArgs;
 use crate::args::OutputFormat;
+use crate::args::nonnegative_range;
+use crate::cache::CacheConfig;
 use crate::format::{Column, Table};
 use crate::http::HttpClient;
 use crate::suggest::{closest_matches, format_did_you_mean};
@@ -53,6 +54,7 @@ struct EntryDetail {
 pub fn run(
     args: &LidaArgs,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let discovery = args.catalog || args.analogue.is_some();
@@ -64,13 +66,13 @@ pub fn run(
     }
 
     if let Some(source) = &args.source {
-        return run_spectrum(args, source, format, writer);
+        return run_spectrum(args, source, format, cache, writer);
     }
     if let Some(analogue) = &args.analogue {
-        return run_analogue_discovery(args, analogue, format, writer);
+        return run_analogue_discovery(args, analogue, format, cache, writer);
     }
     if args.catalog {
-        return run_catalog_listing(args, format, writer);
+        return run_catalog_listing(args, format, cache, writer);
     }
     Err("expected a LIDA filename/path/URL, --catalog, or --analogue <NAME>".into())
 }
@@ -79,11 +81,12 @@ fn run_spectrum(
     args: &LidaArgs,
     source: &OsStr,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let quantity = args.quantity.as_quantity();
     let range = nonnegative_range(args.min, args.max, "wavenumber")?;
-    let (spectrum, provenance) = load_source(source, quantity, args.save.as_deref())?;
+    let (spectrum, provenance) = load_source(source, quantity, args.save.as_deref(), cache)?;
 
     let column = args.quantity.column_name();
     let rows = spectrum
@@ -122,11 +125,12 @@ fn run_spectrum(
 fn run_catalog_listing(
     args: &LidaArgs,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let quantity = args.quantity.as_quantity();
     let index_url = lida_catalog_url(quantity);
-    let client = HttpClient::new()?;
+    let client = HttpClient::with_cache(cache.clone())?;
     let entries = fetch_catalog(&client, quantity)?;
 
     let rows = entries
@@ -182,23 +186,17 @@ fn run_analogue_discovery(
     args: &LidaArgs,
     analogue_query: &str,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let quantity = args.quantity.as_quantity();
     let temp_range = temperature_range(args.temp, args.min_temp, args.max_temp)?;
-    let client = HttpClient::new()?;
+    let client = HttpClient::with_cache(cache.clone())?;
     let entries = fetch_catalog(&client, quantity)?;
 
     let matched = match_analogues(&entries, analogue_query);
     if matched.is_empty() {
-        let candidates: Vec<&str> = entries.iter().map(|entry| entry.analogue.as_str()).collect();
-        let suggestions = closest_matches(analogue_query, candidates, 5);
-        return match format_did_you_mean(&suggestions) {
-            Some(hint) => {
-                Err(format!("no LIDA ice analogue matched \"{analogue_query}\" ({hint})").into())
-            }
-            None => Err(format!("no LIDA ice analogue matched \"{analogue_query}\"").into()),
-        };
+        return Err(no_analogue_match_error(&entries, analogue_query));
     }
 
     let note = (matched.len() > MAX_DETAIL_FETCHES).then(|| {
@@ -318,7 +316,22 @@ fn lida_catalog_url(quantity: Quantity) -> String {
     format!("https://{LIDA_HOST}{path}")
 }
 
-fn fetch_catalog(client: &HttpClient, quantity: Quantity) -> Result<Vec<CatalogEntry>, Box<dyn Error>> {
+fn no_analogue_match_error(entries: &[CatalogEntry], analogue_query: &str) -> Box<dyn Error> {
+    let candidates: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.analogue.as_str())
+        .collect();
+    let suggestions = closest_matches(analogue_query, candidates, 5);
+    match format_did_you_mean(&suggestions) {
+        Some(hint) => format!("no LIDA ice analogue matched \"{analogue_query}\" ({hint})").into(),
+        None => format!("no LIDA ice analogue matched \"{analogue_query}\"").into(),
+    }
+}
+
+fn fetch_catalog(
+    client: &HttpClient,
+    quantity: Quantity,
+) -> Result<Vec<CatalogEntry>, Box<dyn Error>> {
     let url = Url::parse(&lida_catalog_url(quantity))?;
     let bytes = client.get_bytes(&url)?;
     let html = String::from_utf8_lossy(&bytes);
@@ -519,10 +532,11 @@ fn load_source(
     source: &OsStr,
     quantity: Quantity,
     save_path: Option<&Path>,
+    cache: &CacheConfig,
 ) -> Result<(Spectrum, String), Box<dyn Error>> {
     match resolve_source(source, quantity)? {
         LidaSource::Remote(url) => {
-            let (spectrum, bytes) = download_lida(&url, quantity)?;
+            let (spectrum, bytes) = download_lida(&url, quantity, cache)?;
             if let Some(path) = save_path {
                 fs::write(path, &bytes)?;
             }
@@ -530,7 +544,9 @@ fn load_source(
         }
         LidaSource::Local(path) => {
             if save_path.is_some() {
-                return Err("--save is only supported when downloading a remote LIDA export".into());
+                return Err(
+                    "--save is only supported when downloading a remote LIDA export".into(),
+                );
             }
             let provenance = path.display().to_string();
             let spectrum = lida::read_path(&path, quantity)?;
@@ -562,7 +578,11 @@ const fn lida_download_prefix(quantity: Quantity) -> &'static str {
     }
 }
 
-fn download_lida(source: &str, quantity: Quantity) -> Result<(Spectrum, Vec<u8>), Box<dyn Error>> {
+fn download_lida(
+    source: &str,
+    quantity: Quantity,
+    cache: &CacheConfig,
+) -> Result<(Spectrum, Vec<u8>), Box<dyn Error>> {
     let url = Url::parse(source)?;
     let extension = url.path().rsplit_once('.').map(|(_, extension)| extension);
     if url.scheme() != "https"
@@ -575,9 +595,9 @@ fn download_lida(source: &str, quantity: Quantity) -> Result<(Spectrum, Vec<u8>)
     {
         return Err("expected a direct HTTPS LIDA text download for the selected quantity".into());
     }
-    let bytes = HttpClient::new()?.get_bytes(&url)?;
-    let spectrum = lida::read(bytes.as_slice(), quantity)
-        .map_err(|error| format!("{url}: {error}"))?;
+    let bytes = HttpClient::with_cache(cache.clone())?.get_bytes(&url)?;
+    let spectrum =
+        lida::read(bytes.as_slice(), quantity).map_err(|error| format!("{url}: {error}"))?;
     Ok((spectrum, bytes))
 }
 
@@ -688,7 +708,11 @@ mod tests {
             .unwrap()
             .as_nanos();
         let path = env::temp_dir().join(format!("spectre-lida-test-{unique}.txt"));
-        fs::write(&path, "500.0\t0.01\n1000.0\t0.15\n1500.0\t0.25\n2500.0\t0.05\n").unwrap();
+        fs::write(
+            &path,
+            "500.0\t0.01\n1000.0\t0.15\n1500.0\t0.25\n2500.0\t0.05\n",
+        )
+        .unwrap();
 
         let args = LidaArgs {
             quantity: LidaQuantity::Absorbance,
@@ -703,7 +727,13 @@ mod tests {
             save: None,
         };
         let mut output = Vec::new();
-        run(&args, OutputFormat::Tsv, &mut output).unwrap();
+        run(
+            &args,
+            OutputFormat::Tsv,
+            &crate::cache::CacheConfig::disabled(),
+            &mut output,
+        )
+        .unwrap();
         fs::remove_file(&path).unwrap();
 
         let text = String::from_utf8(output).unwrap();

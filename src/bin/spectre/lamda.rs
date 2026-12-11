@@ -9,9 +9,10 @@ use url::Url;
 
 use spectre::database::lamda::LamdaData;
 
-use crate::args::nonnegative_range;
 use crate::args::LamdaArgs;
 use crate::args::OutputFormat;
+use crate::args::nonnegative_range;
+use crate::cache::CacheConfig;
 use crate::format::{Column, Table};
 use crate::http::HttpClient;
 use crate::suggest::{closest_matches, format_did_you_mean};
@@ -36,12 +37,18 @@ struct LoadedLamda {
 pub fn run(
     args: &LamdaArgs,
     format: OutputFormat,
+    cache: &CacheConfig,
     writer: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let range = nonnegative_range(args.min, args.max, "frequency")?;
-    let loaded = load_source(&args.source, args.save.as_deref())?;
+    let loaded = load_source(&args.source, args.save.as_deref(), cache)?;
 
-    let mut partner_names: Vec<&str> = loaded.molecule.collsets.keys().map(String::as_str).collect();
+    let mut partner_names: Vec<&str> = loaded
+        .molecule
+        .collsets
+        .keys()
+        .map(String::as_str)
+        .collect();
     partner_names.sort_unstable();
     let partner_summary = if partner_names.is_empty() {
         "none".to_owned()
@@ -86,10 +93,14 @@ struct DownloadedDataset {
     stem: String,
 }
 
-fn load_source(source: &OsStr, save_path: Option<&Path>) -> Result<LoadedLamda, Box<dyn Error>> {
+fn load_source(
+    source: &OsStr,
+    save_path: Option<&Path>,
+    cache: &CacheConfig,
+) -> Result<LoadedLamda, Box<dyn Error>> {
     match resolve_source(source)? {
         LamdaSource::Dataset { input, stem } => {
-            let downloaded = download_dataset(&stem)?;
+            let downloaded = download_dataset(&stem, cache)?;
             if let Some(path) = save_path {
                 fs::write(path, &downloaded.bytes)?;
             }
@@ -102,7 +113,7 @@ fn load_source(source: &OsStr, save_path: Option<&Path>) -> Result<LoadedLamda, 
             })
         }
         LamdaSource::Url(url) => {
-            let (molecule, bytes) = download_lamda_url(&url)?;
+            let (molecule, bytes) = download_lamda_url(&url, cache)?;
             if let Some(path) = save_path {
                 fs::write(path, &bytes)?;
             }
@@ -153,8 +164,8 @@ fn dataset_url(stem: &str) -> Result<Url, Box<dyn Error>> {
     ))?)
 }
 
-fn download_dataset(stem: &str) -> Result<DownloadedDataset, Box<dyn Error>> {
-    let client = HttpClient::new()?;
+fn download_dataset(stem: &str, cache: &CacheConfig) -> Result<DownloadedDataset, Box<dyn Error>> {
+    let client = HttpClient::with_cache(cache.clone())?;
     let lower = stem.to_ascii_lowercase();
     let mut candidates = vec![lower.clone()];
     if lower != stem {
@@ -202,10 +213,7 @@ fn download_dataset(stem: &str) -> Result<DownloadedDataset, Box<dyn Error>> {
             datasets.dedup();
         }
 
-        if let Some(exact) = datasets
-            .iter()
-            .find(|name| name.eq_ignore_ascii_case(stem))
-        {
+        if let Some(exact) = datasets.iter().find(|name| name.eq_ignore_ascii_case(stem)) {
             let url = dataset_url(exact)?;
             let bytes = client.get_bytes(&url)?;
             let molecule = LamdaData::from_reader(bytes.as_slice())
@@ -264,7 +272,9 @@ fn extract_lamda_species_pages(html: &str) -> Vec<String> {
         if let Some(name) = href.strip_suffix(".html")
             && !name.contains('/')
             && !name.contains(':')
-            && !NON_SPECIES.iter().any(|skip| skip.eq_ignore_ascii_case(name))
+            && !NON_SPECIES
+                .iter()
+                .any(|skip| skip.eq_ignore_ascii_case(name))
             && parse_dataset_stem(name).is_some()
         {
             pages.push(name.to_owned());
@@ -298,7 +308,10 @@ fn extract_lamda_datasets(html: &str) -> Vec<String> {
     datasets
 }
 
-fn download_lamda_url(source: &str) -> Result<(LamdaData, Vec<u8>), Box<dyn Error>> {
+fn download_lamda_url(
+    source: &str,
+    cache: &CacheConfig,
+) -> Result<(LamdaData, Vec<u8>), Box<dyn Error>> {
     let url = Url::parse(source)?;
     let extension = url.path().rsplit_once('.').map(|(_, extension)| extension);
     if url.scheme() != "https"
@@ -311,9 +324,9 @@ fn download_lamda_url(source: &str) -> Result<(LamdaData, Vec<u8>), Box<dyn Erro
     {
         return Err("expected a direct HTTPS LAMDA .dat download URL".into());
     }
-    let bytes = HttpClient::new()?.get_bytes(&url)?;
-    let molecule = LamdaData::from_reader(bytes.as_slice())
-        .map_err(|error| format!("{url}: {error}"))?;
+    let bytes = HttpClient::with_cache(cache.clone())?.get_bytes(&url)?;
+    let molecule =
+        LamdaData::from_reader(bytes.as_slice()).map_err(|error| format!("{url}: {error}"))?;
     Ok((molecule, bytes))
 }
 
@@ -534,17 +547,32 @@ CO
     #[test]
     fn resolves_lamda_dataset_names_and_keeps_paths_local() {
         for (input, expected) in [
-            ("co", "https://home.strw.leidenuniv.nl/~moldata/datafiles/co.dat"),
-            ("CO", "https://home.strw.leidenuniv.nl/~moldata/datafiles/co.dat"),
-            ("13co.dat", "https://home.strw.leidenuniv.nl/~moldata/datafiles/13co.dat"),
-            ("HCO+.DAT", "https://home.strw.leidenuniv.nl/~moldata/datafiles/hco+.dat"),
+            (
+                "co",
+                "https://home.strw.leidenuniv.nl/~moldata/datafiles/co.dat",
+            ),
+            (
+                "CO",
+                "https://home.strw.leidenuniv.nl/~moldata/datafiles/co.dat",
+            ),
+            (
+                "13co.dat",
+                "https://home.strw.leidenuniv.nl/~moldata/datafiles/13co.dat",
+            ),
+            (
+                "HCO+.DAT",
+                "https://home.strw.leidenuniv.nl/~moldata/datafiles/hco+.dat",
+            ),
             (
                 "o-h2o@daniel",
                 "https://home.strw.leidenuniv.nl/~moldata/datafiles/o-h2o@daniel.dat",
             ),
         ] {
             let stem = parse_dataset_stem(input).unwrap();
-            assert_eq!(dataset_url(&stem.to_ascii_lowercase()).unwrap().as_str(), expected);
+            assert_eq!(
+                dataset_url(&stem.to_ascii_lowercase()).unwrap().as_str(),
+                expected
+            );
         }
 
         for local in ["./co.dat", "data/co.dat", "../co.dat", "molecule.inp", ""] {
@@ -579,8 +607,9 @@ CO
             partners: false,
             save: None,
         };
+        let cache = crate::cache::CacheConfig::disabled();
         let mut output = Vec::new();
-        run(&args, OutputFormat::Tsv, &mut output).unwrap();
+        run(&args, OutputFormat::Tsv, &cache, &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("LAMDA (CO,"));
         assert!(text.contains("partners: p-H2"));
@@ -595,7 +624,13 @@ CO
             save: None,
         };
         let mut partner_output = Vec::new();
-        run(&partner_args, OutputFormat::Tsv, &mut partner_output).unwrap();
+        run(
+            &partner_args,
+            OutputFormat::Tsv,
+            &cache,
+            &mut partner_output,
+        )
+        .unwrap();
         let partner_text = String::from_utf8(partner_output).unwrap();
         assert!(partner_text.contains("partner\ttransitions\tn_temps\tt_min_k\tt_max_k\n"));
         assert!(partner_text.contains("p-H2\t1\t2\t10.0\t100.0\n"));
@@ -608,7 +643,7 @@ CO
             save: Some(temp_path("unused")),
         };
         let mut sink = Vec::new();
-        assert!(run(&save_args, OutputFormat::Tsv, &mut sink).is_err());
+        assert!(run(&save_args, OutputFormat::Tsv, &cache, &mut sink).is_err());
 
         fs::remove_file(&path).unwrap();
     }
