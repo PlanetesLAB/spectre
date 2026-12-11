@@ -1,6 +1,8 @@
 //! One-dimensional spectra, spectral axes, Doppler conversions, resampling, smoothing,
 //! and line measurements.
 
+mod refraction;
+
 use codata::SPEED_OF_LIGHT_IN_VACUUM;
 use planetes_ext::arrays::CompensatedSum;
 use planetes_ext::arrays::{mad_std, median_in_place};
@@ -9,6 +11,9 @@ use planetes_ext::types::{BVector, RMatrix, RVector};
 use thiserror::Error;
 
 use crate::constants::SIGMA_TO_FWHM;
+
+pub use refraction::AirRefraction;
+pub use refraction::{air_refractive_index, air_to_vacuum_wavelength, vacuum_to_air_wavelength};
 
 /// Errors returned when constructing or operating on a [`Spectrum`] or [`SpectralAxis`].
 #[derive(Debug, Error, PartialEq)]
