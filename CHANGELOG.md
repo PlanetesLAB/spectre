@@ -2,6 +2,12 @@
 
 All notable changes to `spectre` are documented in this file.
 
+## [1.0.1] - 2026-12-11
+
+### Changed
+
+- Pin `planetes-ext` to `v1.15.1`.
+
 ## [1.0.0] - 2026-12-08
 
 First stable release of `spectre`, covering spectroscopic database readers, an optional query CLI, elliptical Gaussian beam utilities, 1D spectral analysis, and 3D spectral cube analysis.
