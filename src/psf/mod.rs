@@ -1,7 +1,9 @@
-//! Tabulated two-dimensional point-spread functions (PSFs) and 2D FFT convolution.
+//! Tabulated two-dimensional point-spread functions (PSFs), FITS I/O, and 2D FFT convolution.
 
 mod fft;
+mod fits;
 
+use fitsio::errors::Error as FitsioError;
 use planetes_ext::types::RMatrix;
 use thiserror::Error;
 
@@ -37,8 +39,26 @@ pub enum PsfError {
     #[error("invalid PSF option: {0}")]
     InvalidOption(&'static str),
 
+    #[error("unsupported FITS PSF layout: {0}")]
+    UnsupportedFitsLayout(String),
+
+    #[error("FITS PSF header does not specify a pixel scale")]
+    MissingPixelScale,
+
+    #[error("unsupported FITS angular unit `{0}`")]
+    UnsupportedFitsUnit(String),
+
     #[error(transparent)]
     Beam(#[from] BeamError),
+
+    #[error("FITS error: {0}")]
+    Fits(String),
+}
+
+impl From<FitsioError> for PsfError {
+    fn from(err: FitsioError) -> Self {
+        Self::Fits(err.to_string())
+    }
 }
 
 /// Tabulated two-dimensional empirical or simulated point-spread function (PSF)
