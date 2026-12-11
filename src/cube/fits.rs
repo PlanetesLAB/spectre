@@ -2,6 +2,7 @@ use std::path::Path;
 
 use fitsio::FitsFile;
 use fitsio::errors::Error as FitsioError;
+use fitsio::hdu::DescribesHdu;
 use fitsio::hdu::FitsHdu;
 use fitsio::hdu::HduInfo;
 use fitsio::images::ImageDescription;
@@ -11,28 +12,31 @@ use planetes_ext::types::{RTensor, RVector};
 use super::usize_to_f64;
 use super::{CubeError, SpatialAxisUnit};
 use super::{SpatialWcs, SpectralCube};
-use crate::beam::write_fits_beams_table;
+use crate::beam::Beam;
 use crate::beam::{BeamError, FitsBeam};
+use crate::beam::{read_fits_beams_hdu, write_fits_beams_table};
 use crate::spectrum::{DopplerConvention, FluxUnit, SpectralUnit};
 use crate::spectrum::{SpectralAxis, SpectralCoord};
 
 const CFITSIO_KEY_NO_EXIST: i32 = 202;
+const CFITSIO_BAD_HDU_NUM: i32 = 301;
 
 impl SpectralCube {
-    /// Reads a 3D (or 4D single-Stokes) spectral cube from an open [`FitsFile`].
+    /// Reads a 3D (or 4D single-Stokes) spectral cube from `hdu` in an open [`FitsFile`].
     ///
-    /// Reads the primary image HDU, spatial and spectral linear WCS keywords, `BUNIT`,
-    /// optional rest frequency/wavelength (`RESTFRQ`, `RESTFREQ`, or `RESTWAV`), and
-    /// optional Gaussian beam metadata (`BEAMS` table or header `BMAJ`/`BMIN`/`BPA`).
+    /// Supports both linear WCS (`CDELT1`/`CDELT2`/`CDELT3`) and `CD`-matrix headers
+    /// (`CD1_1`..`CD2_2`, `CD3_3`), linear and logarithmic (`-LOG`) spectral axes including
+    /// `WAVE` and `AWAV`, scaled `BUNIT` prefixes (e.g., `10**(-20)*erg/s/cm**2/Angstrom`),
+    /// optional rest frequency/wavelength (`RESTFRQ`, `RESTFREQ`, or `RESTWAV`), and optional
+    /// Gaussian beam metadata (`BEAMS` table or header `BMAJ`/`BMIN`/`BPA`).
     ///
     /// # Errors
-    /// Returns [`CubeError`] if the FITS layout is not 3D (or 4D with `NAXIS4 == 1`),
+    /// Returns [`CubeError`] if the HDU layout is not 3D (or 4D with `NAXIS4 == 1`),
     /// if WCS or unit keywords are unsupported, or if beam validation fails.
-    pub fn from_fits_file(fits_file: &mut FitsFile) -> Result<Self, CubeError> {
-        let primary = fits_file.primary_hdu()?;
-        let HduInfo::ImageInfo { shape, .. } = &primary.info else {
+    pub fn from_fits_hdu(fits_file: &mut FitsFile, hdu: &FitsHdu) -> Result<Self, CubeError> {
+        let HduInfo::ImageInfo { shape, .. } = &hdu.info else {
             return Err(CubeError::UnsupportedFitsLayout(
-                "primary HDU is not an image".to_string(),
+                "HDU is not an image".to_string(),
             ));
         };
 
@@ -48,20 +52,19 @@ impl SpectralCube {
             return Err(CubeError::EmptyCube);
         }
 
-        let raw: Vec<f64> = primary.read_image(fits_file)?;
-        let data = RTensor::from_shape_vec((n_spec, ny, nx), raw)
+        let raw: Vec<f64> = hdu.read_image(fits_file)?;
+        let mut data = RTensor::from_shape_vec((n_spec, ny, nx), raw)
             .map_err(|err| CubeError::Fits(err.to_string()))?;
 
-        let spatial_wcs = read_spatial_wcs(fits_file, &primary)?;
-        let spectral_axis = read_spectral_axis(fits_file, &primary, n_spec)?;
-        let bunit_raw = read_optional_string(fits_file, &primary, "BUNIT")?;
-        let flux_unit = parse_bunit(bunit_raw.as_deref())?;
+        let spatial_wcs = read_spatial_wcs(fits_file, hdu)?;
+        let spectral_axis = read_spectral_axis(fits_file, hdu, n_spec)?;
+        let bunit_raw = read_optional_string(fits_file, hdu, "BUNIT")?;
+        let (flux_unit, bunit_scale) = parse_bunit_with_scale(bunit_raw.as_deref())?;
+        if (bunit_scale - 1.0).abs() > 0.0 {
+            data.mapv_inplace(|v| v * bunit_scale);
+        }
 
-        let beam = match FitsBeam::from_fits_file(fits_file) {
-            Ok(b) => Some(b),
-            Err(BeamError::MissingFitsBeam) => None,
-            Err(err) => return Err(err.into()),
-        };
+        let beam = read_cube_beam(fits_file, hdu)?;
 
         let mut cube = Self::new(data, spectral_axis, spatial_wcs, flux_unit)?;
         if let Some(b) = beam {
@@ -70,13 +73,37 @@ impl SpectralCube {
         Ok(cube)
     }
 
-    /// Opens a FITS file at `path` and reads a [`SpectralCube`].
+    /// Reads a 3D (or 4D single-Stokes) spectral cube from the primary HDU of an open
+    /// [`FitsFile`].
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::from_fits_hdu`].
+    pub fn from_fits_file(fits_file: &mut FitsFile) -> Result<Self, CubeError> {
+        let primary = fits_file.primary_hdu()?;
+        Self::from_fits_hdu(fits_file, &primary)
+    }
+
+    /// Opens a FITS file at `path` and reads a [`SpectralCube`] from the primary HDU.
     ///
     /// # Errors
     /// Returns [`CubeError`] if the file cannot be opened or fails cube validation.
     pub fn from_fits_path(path: impl AsRef<Path>) -> Result<Self, CubeError> {
         let mut fits_file = FitsFile::open(path)?;
         Self::from_fits_file(&mut fits_file)
+    }
+
+    /// Opens a FITS file at `path` and reads a [`SpectralCube`] from the specified HDU
+    /// (by 0-based index or extension name, e.g., `"SCI"`, `"DATA"`, or `1`).
+    ///
+    /// # Errors
+    /// Returns [`CubeError`] if opening the file, locating the HDU, or parsing the cube fails.
+    pub fn from_fits_path_hdu<T: DescribesHdu>(
+        path: impl AsRef<Path>,
+        hdu_description: T,
+    ) -> Result<Self, CubeError> {
+        let mut fits_file = FitsFile::open(path)?;
+        let hdu = fits_file.hdu(hdu_description)?;
+        Self::from_fits_hdu(&mut fits_file, &hdu)
     }
 
     /// Writes the cube to a FITS file at `path` (overwriting if it already exists).
@@ -162,12 +189,7 @@ pub(crate) fn read_spatial_wcs(
     let crpix2 = read_optional_f64(fits_file, hdu, "CRPIX2")?.unwrap_or(1.0);
     let crval1 = read_optional_f64(fits_file, hdu, "CRVAL1")?.unwrap_or(0.0);
     let crval2 = read_optional_f64(fits_file, hdu, "CRVAL2")?.unwrap_or(0.0);
-    let cdelt1 = read_optional_f64(fits_file, hdu, "CDELT1")?.ok_or(CubeError::InvalidWcs(
-        "FITS cube header is missing CDELT1",
-    ))?;
-    let cdelt2 = read_optional_f64(fits_file, hdu, "CDELT2")?.ok_or(CubeError::InvalidWcs(
-        "FITS cube header is missing CDELT2",
-    ))?;
+    let (cdelt1, cdelt2) = read_spatial_scales(fits_file, hdu)?;
 
     let wcs = SpatialWcs {
         ctype1,
@@ -184,6 +206,52 @@ pub(crate) fn read_spatial_wcs(
     Ok(wcs)
 }
 
+fn read_spatial_scales(fits_file: &mut FitsFile, hdu: &FitsHdu) -> Result<(f64, f64), CubeError> {
+    let cdelt1 = read_optional_f64(fits_file, hdu, "CDELT1")?;
+    let cdelt2 = read_optional_f64(fits_file, hdu, "CDELT2")?;
+    if let (Some(d1), Some(d2)) = (cdelt1, cdelt2) {
+        return Ok((d1, d2));
+    }
+
+    let cd11 = read_optional_f64(fits_file, hdu, "CD1_1")?;
+    let cd22 = read_optional_f64(fits_file, hdu, "CD2_2")?;
+    if let (Some(c11), Some(c22)) = (cd11, cd22) {
+        let c12 = read_optional_f64(fits_file, hdu, "CD1_2")?.unwrap_or(0.0);
+        let c21 = read_optional_f64(fits_file, hdu, "CD2_1")?.unwrap_or(0.0);
+        let s1 = c11.hypot(c21);
+        let s2 = c12.hypot(c22);
+        let signed_1 = if c11 < 0.0 { -s1 } else { s1 };
+        let signed_2 = if c22 < 0.0 { -s2 } else { s2 };
+        return Ok((signed_1, signed_2));
+    }
+
+    if cdelt1.is_none() {
+        Err(CubeError::InvalidWcs(
+            "FITS cube header is missing CDELT1 (and CD1_1)",
+        ))
+    } else {
+        Err(CubeError::InvalidWcs(
+            "FITS cube header is missing CDELT2 (and CD2_2)",
+        ))
+    }
+}
+
+fn read_cube_beam(fits_file: &mut FitsFile, hdu: &FitsHdu) -> Result<Option<FitsBeam>, CubeError> {
+    match fits_file.hdu("BEAMS") {
+        Ok(beams_hdu) => Ok(Some(FitsBeam::Table(read_fits_beams_hdu(
+            fits_file, &beams_hdu,
+        )?))),
+        Err(FitsioError::Fits(err)) if err.status == CFITSIO_BAD_HDU_NUM => {
+            match Beam::from_fits_hdu(fits_file, hdu) {
+                Ok(beam) => Ok(Some(FitsBeam::Single(beam))),
+                Err(BeamError::MissingFitsBeam) => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn read_spectral_axis(
     fits_file: &mut FitsFile,
     hdu: &FitsHdu,
@@ -192,19 +260,33 @@ fn read_spectral_axis(
     let ctype3 = read_optional_string(fits_file, hdu, "CTYPE3")?
         .unwrap_or_else(|| "FREQ".to_string());
     let cunit3 = read_optional_string(fits_file, hdu, "CUNIT3")?;
-    let (unit, default_doppler) = parse_spectral_ctype_unit(&ctype3, cunit3.as_deref())?;
+    let (unit, default_doppler, is_log) = parse_spectral_ctype_unit(&ctype3, cunit3.as_deref())?;
 
     let crpix3 = read_optional_f64(fits_file, hdu, "CRPIX3")?.unwrap_or(1.0);
     let crval3 = read_optional_f64(fits_file, hdu, "CRVAL3")?.ok_or(CubeError::InvalidWcs(
         "FITS cube header is missing CRVAL3",
     ))?;
-    let cdelt3 = read_optional_f64(fits_file, hdu, "CDELT3")?.ok_or(CubeError::InvalidWcs(
-        "FITS cube header is missing CDELT3",
-    ))?;
+    let cdelt3 = read_optional_f64(fits_file, hdu, "CDELT3")?
+        .or(read_optional_f64(fits_file, hdu, "CD3_3")?)
+        .ok_or(CubeError::InvalidWcs(
+            "FITS cube header is missing CDELT3 (and CD3_3)",
+        ))?;
 
-    let values = RVector::from_shape_fn(n_spec, |k| {
-        (usize_to_f64(k + 1) - crpix3).mul_add(cdelt3, crval3)
-    });
+    let values = if is_log {
+        if !crval3.is_finite() || crval3 <= 0.0 || !cdelt3.is_finite() || cdelt3 == 0.0 {
+            return Err(CubeError::InvalidWcs(
+                "logarithmic spectral WCS requires positive CRVAL3 and nonzero CDELT3",
+            ));
+        }
+        let d_ln = cdelt3 / crval3;
+        RVector::from_shape_fn(n_spec, |k| {
+            crval3 * ((usize_to_f64(k + 1) - crpix3) * d_ln).exp()
+        })
+    } else {
+        RVector::from_shape_fn(n_spec, |k| {
+            (usize_to_f64(k + 1) - crpix3).mul_add(cdelt3, crval3)
+        })
+    };
     let mut axis = SpectralAxis::from_centers(values, unit)?;
 
     let rest = if let Some(rest_hz) = read_optional_f64(fits_file, hdu, "RESTFRQ")?
@@ -237,14 +319,23 @@ fn write_spectral_axis(
     hdu: &FitsHdu,
     axis: &SpectralAxis,
 ) -> Result<(), CubeError> {
-    let (ctype3, cunit3) = spectral_unit_to_fits(axis.unit(), axis.doppler());
+    let (base_ctype, cunit3) = spectral_unit_to_fits(axis.unit(), axis.doppler());
     let vals = axis.values();
     let n = vals.len();
     let crval3 = vals[0];
-    let cdelt3 = if n >= 2 {
-        (vals[n - 1] - vals[0]) / usize_to_f64(n - 1)
+    let is_log = is_log_spaced(vals);
+    let (ctype3, cdelt3) = if is_log {
+        let log_ctype = match base_ctype {
+            "WAVE" => "WAVE-LOG",
+            "FREQ" => "FREQ-LOG",
+            other => other,
+        };
+        let d_ln = (vals[n - 1] / vals[0]).ln() / usize_to_f64(n - 1);
+        (log_ctype, crval3 * d_ln)
+    } else if n >= 2 {
+        (base_ctype, (vals[n - 1] - vals[0]) / usize_to_f64(n - 1))
     } else {
-        1.0
+        (base_ctype, 1.0)
     };
 
     hdu.write_key(fits_file, "CTYPE3", ctype3)?;
@@ -258,6 +349,28 @@ fn write_spectral_axis(
         hdu.write_key(fits_file, "RESTFRQ", rest_hz)?;
     }
     Ok(())
+}
+
+fn is_log_spaced(vals: &RVector) -> bool {
+    let n = vals.len();
+    if n < 3 || vals[0] <= 0.0 || vals[n - 1] <= 0.0 {
+        return false;
+    }
+    let avg_lin = (vals[n - 1] - vals[0]) / usize_to_f64(n - 1);
+    if avg_lin.abs() <= f64::EPSILON {
+        return false;
+    }
+    let max_lin_dev = (0..(n - 1))
+        .map(|i| ((vals[i + 1] - vals[i]) - avg_lin).abs() / avg_lin.abs())
+        .fold(0.0_f64, f64::max);
+    if max_lin_dev <= 1e-5 {
+        return false;
+    }
+    let avg_log = (vals[n - 1] / vals[0]).ln() / usize_to_f64(n - 1);
+    let max_log_dev = (0..(n - 1))
+        .map(|i| ((vals[i + 1] / vals[i]).ln() - avg_log).abs() / avg_log.abs())
+        .fold(0.0_f64, f64::max);
+    max_log_dev <= 1e-5
 }
 
 fn parse_spatial_unit(raw: Option<&str>) -> Result<SpatialAxisUnit, CubeError> {
@@ -275,11 +388,12 @@ fn parse_spatial_unit(raw: Option<&str>) -> Result<SpatialAxisUnit, CubeError> {
 fn parse_spectral_ctype_unit(
     ctype3: &str,
     cunit3: Option<&str>,
-) -> Result<(SpectralUnit, DopplerConvention), CubeError> {
+) -> Result<(SpectralUnit, DopplerConvention, bool), CubeError> {
     let ct = ctype3.trim().to_ascii_uppercase();
+    let is_log = ct.ends_with("-LOG");
     let (default_unit, doppler) = if ct.starts_with("FREQ") {
         (SpectralUnit::Hz, DopplerConvention::Radio)
-    } else if ct.starts_with("WAVE") {
+    } else if ct.starts_with("WAVE") || ct.starts_with("AWAV") {
         (SpectralUnit::Meter, DopplerConvention::Optical)
     } else if ct.starts_with("VRAD") {
         (SpectralUnit::MetersPerSecond, DopplerConvention::Radio)
@@ -307,14 +421,14 @@ fn parse_spectral_ctype_unit(
             "mm" => SpectralUnit::Millimeter,
             "um" | "micron" | "microns" => SpectralUnit::Micrometer,
             "nm" => SpectralUnit::Nanometer,
-            "angstrom" | "a" | "aa" => SpectralUnit::Angstrom,
+            "angstrom" | "angstroms" | "a" | "aa" => SpectralUnit::Angstrom,
             "cm-1" | "cm^-1" | "1/cm" => SpectralUnit::InvCm,
             "m/s" | "m s-1" | "m s^-1" => SpectralUnit::MetersPerSecond,
             "km/s" | "km s-1" | "km s^-1" => SpectralUnit::KilometersPerSecond,
             _ => return Err(CubeError::UnsupportedFitsUnit(u.to_string())),
         },
     };
-    Ok((unit, doppler))
+    Ok((unit, doppler, is_log))
 }
 
 fn spectral_unit_to_fits(
@@ -345,34 +459,106 @@ const fn doppler_ctype(doppler: Option<DopplerConvention>) -> &'static str {
     }
 }
 
-pub(crate) fn parse_bunit(raw: Option<&str>) -> Result<FluxUnit, CubeError> {
+pub(crate) fn parse_bunit_with_scale(raw: Option<&str>) -> Result<(FluxUnit, f64), CubeError> {
     let Some(s) = raw else {
-        return Ok(FluxUnit::Dimensionless);
+        return Ok((FluxUnit::Dimensionless, 1.0));
     };
-    let norm: String = s
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    match norm.as_str() {
-        "" | "dimensionless" => Ok(FluxUnit::Dimensionless),
-        "jy/beam" | "jy beam-1" | "jy beam^-1" => Ok(FluxUnit::JyPerBeam),
-        "mjy/beam" | "mjy beam-1" | "mjy beam^-1" => Ok(FluxUnit::MilliJyPerBeam),
-        "jy" | "jy/pixel" | "jy/pix" => Ok(FluxUnit::Jy),
-        "mjy" => Ok(FluxUnit::MilliJy),
-        "jy/sr" | "jy sr-1" | "jy sr^-1" => Ok(FluxUnit::JyPerSr),
-        "mjy/sr" | "mjy sr-1" | "mjy sr^-1" => Ok(FluxUnit::MJyPerSr),
-        "k" | "kelvin" => Ok(FluxUnit::Kelvin),
-        "mk" | "millikelvin" => Ok(FluxUnit::MilliKelvin),
-        "erg s-1 cm-2 hz-1 sr-1" | "erg/s/cm^2/hz/sr" | "erg cm-2 s-1 hz-1 sr-1" => {
-            Ok(FluxUnit::ErgPerSPerCm2PerHzPerSr)
-        }
-        "erg s-1 cm-2 hz-1" | "erg/s/cm^2/hz" => Ok(FluxUnit::ErgPerSPerCm2PerHz),
-        "erg s-1 cm-2 a-1" | "erg/s/cm^2/a" => Ok(FluxUnit::ErgPerSPerCm2PerAngstrom),
-        "w m-2 um-1" | "w/m^2/um" => Ok(FluxUnit::WPerM2PerUm),
-        _ => Err(CubeError::UnsupportedFitsUnit(s.trim().to_string())),
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok((FluxUnit::Dimensionless, 1.0));
     }
+
+    let (scale, rest) = split_bunit_scale_prefix(trimmed)?;
+    let collapsed: String = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // Check case-sensitive SI prefix distinctions (`mJy` vs `MJy`, `mK` vs `K`) first.
+    match collapsed.as_str() {
+        "mJy/beam" | "mJy beam-1" | "mJy beam^-1" | "mJy beam**-1" => {
+            return Ok((FluxUnit::MilliJyPerBeam, scale));
+        }
+        "mJy" | "mJy/pixel" | "mJy/pix" => return Ok((FluxUnit::MilliJy, scale)),
+        "MJy/sr" | "MJy sr-1" | "MJy sr^-1" | "MJy sr**-1" => {
+            return Ok((FluxUnit::MJyPerSr, scale));
+        }
+        "mK" => return Ok((FluxUnit::MilliKelvin, scale)),
+        "MJy/beam" | "MJy beam-1" | "mJy/sr" | "mJy sr-1" | "MK" => {
+            return Err(CubeError::UnsupportedFitsUnit(trimmed.to_string()));
+        }
+        _ => {}
+    }
+
+    let lower = collapsed.to_ascii_lowercase();
+    let unit = match lower.as_str() {
+        "" | "dimensionless" => FluxUnit::Dimensionless,
+        "jy/beam" | "jy beam-1" | "jy beam^-1" | "jy beam**-1" => FluxUnit::JyPerBeam,
+        "jy" | "jy/pixel" | "jy/pix" => FluxUnit::Jy,
+        "jy/sr" | "jy sr-1" | "jy sr^-1" | "jy sr**-1" => FluxUnit::JyPerSr,
+        "k" | "kelvin" => FluxUnit::Kelvin,
+        "millikelvin" => FluxUnit::MilliKelvin,
+        "erg s-1 cm-2 hz-1 sr-1"
+        | "erg/s/cm^2/hz/sr"
+        | "erg/s/cm**2/hz/sr"
+        | "erg/s/cm2/hz/sr"
+        | "erg cm-2 s-1 hz-1 sr-1" => FluxUnit::ErgPerSPerCm2PerHzPerSr,
+        "erg s-1 cm-2 hz-1" | "erg/s/cm^2/hz" | "erg/s/cm**2/hz" | "erg/s/cm2/hz"
+        | "erg cm-2 s-1 hz-1" => FluxUnit::ErgPerSPerCm2PerHz,
+        "erg s-1 cm-2 a-1"
+        | "erg s-1 cm-2 angstrom-1"
+        | "erg/s/cm^2/a"
+        | "erg/s/cm**2/a"
+        | "erg/s/cm2/a"
+        | "erg/s/cm^2/angstrom"
+        | "erg/s/cm**2/angstrom"
+        | "erg/s/cm2/angstrom"
+        | "erg cm-2 s-1 a-1"
+        | "erg cm-2 s-1 angstrom-1" => FluxUnit::ErgPerSPerCm2PerAngstrom,
+        "w m-2 um-1" | "w/m^2/um" | "w/m**2/um" | "w/m2/um" | "w/m^2/micron" | "w/m**2/micron"
+        | "w/m2/micron" => FluxUnit::WPerM2PerUm,
+        _ => return Err(CubeError::UnsupportedFitsUnit(trimmed.to_string())),
+    };
+    Ok((unit, scale))
+}
+
+fn split_bunit_scale_prefix(s: &str) -> Result<(f64, &str), CubeError> {
+    if let Some(after_10) = s.strip_prefix("10**").or_else(|| s.strip_prefix("10^")) {
+        let (exp_str, rem) = if let Some(inner) = after_10.strip_prefix('(') {
+            let Some(close) = inner.find(')') else {
+                return Err(CubeError::UnsupportedFitsUnit(s.to_string()));
+            };
+            (&inner[..close], &inner[(close + 1)..])
+        } else {
+            let end = after_10
+                .find(|c: char| !(c.is_ascii_digit() || c == '+' || c == '-' || c == '.'))
+                .unwrap_or(after_10.len());
+            (&after_10[..end], &after_10[end..])
+        };
+        let exp: f64 = exp_str
+            .trim()
+            .parse()
+            .map_err(|_| CubeError::UnsupportedFitsUnit(s.to_string()))?;
+        let scale = 10.0_f64.powf(exp);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(CubeError::UnsupportedFitsUnit(s.to_string()));
+        }
+        let unit_part = rem.trim_start().trim_start_matches('*').trim_start();
+        return Ok((scale, unit_part));
+    }
+
+    let first_sep = s.find(|c: char| c == '*' || c.is_whitespace());
+    if let Some(idx) = first_sep {
+        let head = &s[..idx];
+        if head.chars().any(|c| c.is_ascii_digit())
+            && let Ok(scale) = head.parse::<f64>()
+        {
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(CubeError::UnsupportedFitsUnit(s.to_string()));
+            }
+            let unit_part = s[idx..].trim_start().trim_start_matches('*').trim_start();
+            return Ok((scale, unit_part));
+        }
+    }
+
+    Ok((1.0, s))
 }
 
 pub(crate) const fn bunit_to_fits_str(unit: FluxUnit) -> &'static str {
