@@ -14,6 +14,9 @@ use thiserror::Error;
 
 use crate::beam::{Angle, Beam, SolidAngle, SurfaceBrightness};
 use crate::beam::{BeamError, FitsBeam};
+use crate::psf::PsfError;
+use crate::psf::convolve_fft;
+use crate::psf::{ConvolveOptions, MatchingOptions, Psf};
 use crate::spectrum::{DopplerConvention, FluxUnit, SpectralUnit, SpectrumError};
 use crate::spectrum::{SpectralAxis, SpectralCoord, Spectrum};
 
@@ -53,6 +56,9 @@ pub enum CubeError {
 
     #[error(transparent)]
     Beam(#[from] BeamError),
+
+    #[error(transparent)]
+    Psf(#[from] PsfError),
 
     #[error(transparent)]
     Spectrum(#[from] SpectrumError),
@@ -287,6 +293,17 @@ impl SpatialWcs {
             ));
         }
         Self::celestial_sin(ra_deg, dec_deg, dx, nx, ny)
+    }
+
+    pub(crate) fn square_pixel_scale(&self, distance_pc: Option<f64>) -> Result<Angle, CubeError> {
+        let (dx, dy) = self.pixel_scales(distance_pc)?;
+        let max_d = dx.as_rad().max(dy.as_rad());
+        if (dx.as_rad() - dy.as_rad()).abs() / max_d > 1e-3 {
+            return Err(CubeError::InvalidWcs(
+                "2D convolution requires square spatial pixels",
+            ));
+        }
+        Ok(dx)
     }
 }
 
@@ -846,6 +863,91 @@ impl SpectralCube {
         })
     }
 
+    /// Convolves every channel of the cube with a tabulated 2D [`Psf`] via 2D FFT convolution.
+    ///
+    /// Verifies that the cube's square spatial pixel scale matches `psf.pixel_scale()` within
+    /// $0.1\%$. Clears any analytical Gaussian [`FitsBeam`] metadata on the returned cube.
+    /// When `options.preserve_nan` is `false`, any existing cube mask is cleared because
+    /// masked voxels have been interpolated or filled.
+    ///
+    /// # Errors
+    /// Returns [`CubeError::InvalidWcs`] if pixels are non-square, `distance_pc` is missing
+    /// for `AU` axes, or the WCS pixel scale does not match `psf.pixel_scale()`, or propagates
+    /// [`PsfError`] from [`convolve_fft`].
+    pub fn convolve_with_psf(
+        &self,
+        psf: &Psf,
+        distance_pc: Option<f64>,
+        options: ConvolveOptions,
+    ) -> Result<Self, CubeError> {
+        let pixel_scale = self.spatial_wcs.square_pixel_scale(distance_pc)?;
+        verify_psf_scale(pixel_scale, psf)?;
+        self.convolve_channels_fft(psf.data(), options)
+    }
+
+    /// Computes a regularized Fourier PSF matching kernel transforming `source` to `target`
+    /// and convolves every channel of the cube with that kernel.
+    ///
+    /// # Errors
+    /// Returns [`CubeError::InvalidWcs`] if pixels are non-square, `distance_pc` is missing
+    /// for `AU` axes, or the WCS pixel scale does not match `source`/`target`, or propagates
+    /// [`PsfError`] from [`Psf::matching_kernel`] and [`convolve_fft`].
+    pub fn match_psf(
+        &self,
+        source: &Psf,
+        target: &Psf,
+        distance_pc: Option<f64>,
+        matching: MatchingOptions,
+        convolve: ConvolveOptions,
+    ) -> Result<Self, CubeError> {
+        let pixel_scale = self.spatial_wcs.square_pixel_scale(distance_pc)?;
+        verify_psf_scale(pixel_scale, source)?;
+        verify_psf_scale(pixel_scale, target)?;
+        let kernel = source.matching_kernel(target, matching)?;
+        self.convolve_channels_fft(&kernel, convolve)
+    }
+
+    fn convolve_channels_fft(
+        &self,
+        kernel: &RMatrix,
+        options: ConvolveOptions,
+    ) -> Result<Self, CubeError> {
+        let (n_spec, ny, nx) = self.shape();
+        let mut out_data = RTensor::zeros((n_spec, ny, nx));
+        let mut slice = RMatrix::zeros((ny, nx));
+
+        for k in 0..n_spec {
+            for y in 0..ny {
+                for x in 0..nx {
+                    slice[[y, x]] = if self.is_masked(k, y, x) {
+                        f64::NAN
+                    } else {
+                        self.data[[k, y, x]]
+                    };
+                }
+            }
+            let convolved = convolve_fft(&slice, kernel, options)?;
+            for y in 0..ny {
+                for x in 0..nx {
+                    out_data[[k, y, x]] = convolved[[y, x]];
+                }
+            }
+        }
+
+        Ok(Self {
+            data: out_data,
+            spectral_axis: self.spectral_axis.clone(),
+            spatial_wcs: self.spatial_wcs.clone(),
+            flux_unit: self.flux_unit,
+            beam: None,
+            mask: if options.preserve_nan {
+                self.mask.clone()
+            } else {
+                None
+            },
+        })
+    }
+
     fn channel_beam(&self, channel: usize) -> Result<Beam, CubeError> {
         match &self.beam {
             Some(FitsBeam::Single(b)) => Ok(*b),
@@ -892,15 +994,20 @@ impl SpectralCube {
     }
 
     fn square_pixel_scale(&self, distance_pc: Option<f64>) -> Result<Angle, CubeError> {
-        let (dx, dy) = self.spatial_wcs.pixel_scales(distance_pc)?;
-        let max_d = dx.as_rad().max(dy.as_rad());
-        if (dx.as_rad() - dy.as_rad()).abs() / max_d > 1e-3 {
-            return Err(CubeError::InvalidWcs(
-                "2D Gaussian beam convolution requires square spatial pixels",
-            ));
-        }
-        Ok(dx)
+        self.spatial_wcs.square_pixel_scale(distance_pc)
     }
+}
+
+pub(crate) fn verify_psf_scale(wcs_scale: Angle, psf: &Psf) -> Result<(), CubeError> {
+    let w = wcs_scale.as_rad();
+    let p = psf.pixel_scale().as_rad();
+    let max_s = w.max(p);
+    if (w - p).abs() / max_s > 1e-3 {
+        return Err(CubeError::InvalidWcs(
+            "PSF pixel scale does not match spatial WCS pixel scale",
+        ));
+    }
+    Ok(())
 }
 
 /// Spatial collapse mode for [`SpectralCube::extract_spectrum`].
@@ -1038,8 +1145,10 @@ mod tests {
     use super::SpectrumAggregation;
     use crate::beam::FitsBeam;
     use crate::beam::{Angle, Beam, SurfaceBrightness};
-    use crate::spectrum::{FluxUnit, SpectralUnit};
+    use crate::psf::FourierWindow;
+    use crate::psf::{ConvolveOptions, MatchingOptions, Psf};
     use crate::spectrum::SpectralAxis;
+    use crate::spectrum::{FluxUnit, SpectralUnit};
 
     #[test]
     fn composes_masks_and_extracts_sum_mean_and_integrated_flux_spectra() {
@@ -1239,5 +1348,78 @@ mod tests {
             })
             .unwrap();
         assert!((obs_flux.flux()[0] - expected_jy).abs() / expected_jy < 1e-3);
+    }
+
+    #[test]
+    fn convolves_and_matches_spectral_cube_with_tabulated_psfs() {
+        let (n_spec, ny, nx) = (2, 41, 41);
+        let scale = Angle::from_arcsec(0.02);
+        let wcs = SpatialWcs::celestial_sin(160.0, -35.0, scale, nx, ny).unwrap();
+        let axis = SpectralAxis::from_centers(
+            RVector::from_vec(vec![1.65, 2.15]),
+            SpectralUnit::Micrometer,
+        )
+        .unwrap();
+
+        let src_beam = Beam::circular(Angle::from_arcsec(0.08)).unwrap();
+        let tgt_beam = Beam::circular(Angle::from_arcsec(0.16)).unwrap();
+        let src_psf = Psf::from_beam(src_beam, scale, Some((31, 31))).unwrap();
+        let tgt_psf = Psf::from_beam(tgt_beam, scale, Some((31, 31))).unwrap();
+
+        // Point source in channel 0 (flux 1.0) and channel 1 (flux 2.5).
+        let mut raw = RTensor::zeros((n_spec, ny, nx));
+        raw[[0, 20, 20]] = 1.0;
+        raw[[1, 20, 20]] = 2.5;
+        let cube = SpectralCube::new(raw, axis, wcs, FluxUnit::Jy).unwrap();
+
+        let conv = cube
+            .convolve_with_psf(&src_psf, None, ConvolveOptions::default())
+            .unwrap();
+        assert!(conv.beam().is_none());
+
+        let matched = conv
+            .match_psf(
+                &src_psf,
+                &tgt_psf,
+                None,
+                MatchingOptions {
+                    window: FourierWindow::SplitCosineBell {
+                        alpha: 0.3,
+                        beta: 0.35,
+                    },
+                    wiener: Some(1e-5),
+                    normalize: true,
+                },
+                ConvolveOptions::default(),
+            )
+            .unwrap();
+
+        let direct_tgt = cube
+            .convolve_with_psf(&tgt_psf, None, ConvolveOptions::default())
+            .unwrap();
+
+        for k in 0..n_spec {
+            let l1: f64 = (0..ny)
+                .flat_map(|y| (0..nx).map(move |x| (y, x)))
+                .map(|(y, x)| (matched.data()[[k, y, x]] - direct_tgt.data()[[k, y, x]]).abs())
+                .sum();
+            let total: f64 = (0..ny)
+                .flat_map(|y| (0..nx).map(move |x| (y, x)))
+                .map(|(y, x)| matched.data()[[k, y, x]])
+                .sum();
+            let expected_total = if k == 0 { 1.0 } else { 2.5 };
+            assert!(
+                (total - expected_total).abs() < 1e-2,
+                "channel {k} flux mismatch: {total} vs {expected_total}"
+            );
+            assert!(l1 / expected_total < 2e-2, "channel {k} L1 mismatch: {l1}");
+        }
+
+        // Pixel-scale mismatch is rejected.
+        let wrong_psf = Psf::from_beam(src_beam, Angle::from_arcsec(0.05), Some((15, 15))).unwrap();
+        assert!(matches!(
+            cube.convolve_with_psf(&wrong_psf, None, ConvolveOptions::default()),
+            Err(super::CubeError::InvalidWcs(_))
+        ));
     }
 }

@@ -8,10 +8,13 @@ use planetes_ext::types::RMatrix;
 
 use super::CubeError;
 use super::fits::{bunit_to_fits_str, read_optional_string, read_spatial_wcs, write_spatial_wcs};
+use super::verify_psf_scale;
 use super::{SpatialWcs, SpectralCube};
 use crate::beam::Beam;
 use crate::beam::{BeamError, FitsBeam};
 use crate::constants::SIGMA_TO_FWHM;
+use crate::psf::convolve_fft;
+use crate::psf::{ConvolveOptions, MatchingOptions, Psf};
 use crate::spectrum::{FluxUnit, SpectralUnit};
 
 /// Two-dimensional spatial map produced by collapsing a [`SpectralCube`] along its
@@ -25,6 +28,31 @@ pub struct Map2D {
 }
 
 impl Map2D {
+    /// Constructs a validated 2D spatial map with its spatial WCS, FITS `BUNIT` string,
+    /// and optional Gaussian beam.
+    ///
+    /// # Errors
+    /// Returns [`CubeError::EmptyCube`] if `data` has a zero-length axis or
+    /// [`CubeError::InvalidWcs`] if `spatial_wcs` fails validation.
+    pub fn new(
+        data: RMatrix,
+        spatial_wcs: SpatialWcs,
+        unit: impl Into<String>,
+        beam: Option<Beam>,
+    ) -> Result<Self, CubeError> {
+        let (ny, nx) = data.dim();
+        if ny == 0 || nx == 0 {
+            return Err(CubeError::EmptyCube);
+        }
+        spatial_wcs.validate()?;
+        Ok(Self {
+            data,
+            spatial_wcs,
+            unit: unit.into(),
+            beam,
+        })
+    }
+
     /// Underlying `(ny, nx)` map array.
     #[must_use]
     pub const fn data(&self) -> &RMatrix {
@@ -53,6 +81,66 @@ impl Map2D {
     #[must_use]
     pub const fn beam(&self) -> Option<Beam> {
         self.beam
+    }
+
+    /// Convolves the 2D map with an arbitrary 2D `kernel` via 2D FFT convolution.
+    ///
+    /// Clears any analytical Gaussian [`Beam`] metadata on the returned map.
+    ///
+    /// # Errors
+    /// Propagates [`crate::psf::PsfError`] from [`convolve_fft`].
+    pub fn convolve_with_kernel(
+        &self,
+        kernel: &RMatrix,
+        options: ConvolveOptions,
+    ) -> Result<Self, CubeError> {
+        let data = convolve_fft(&self.data, kernel, options)?;
+        Ok(Self {
+            data,
+            spatial_wcs: self.spatial_wcs.clone(),
+            unit: self.unit.clone(),
+            beam: None,
+        })
+    }
+
+    /// Convolves the 2D map with a tabulated 2D [`Psf`] via 2D FFT convolution.
+    ///
+    /// Verifies that the map's square spatial pixel scale matches `psf.pixel_scale()` within
+    /// $0.1\%$ and clears any analytical Gaussian [`Beam`] metadata.
+    ///
+    /// # Errors
+    /// Returns [`CubeError::InvalidWcs`] if pixels are non-square, `distance_pc` is missing
+    /// for `AU` axes, or pixel scales do not match, or propagates [`crate::psf::PsfError`].
+    pub fn convolve_with_psf(
+        &self,
+        psf: &Psf,
+        distance_pc: Option<f64>,
+        options: ConvolveOptions,
+    ) -> Result<Self, CubeError> {
+        let pixel_scale = self.spatial_wcs.square_pixel_scale(distance_pc)?;
+        verify_psf_scale(pixel_scale, psf)?;
+        self.convolve_with_kernel(psf.data(), options)
+    }
+
+    /// Computes a regularized Fourier PSF matching kernel transforming `source` to `target`
+    /// and convolves this map with that kernel.
+    ///
+    /// # Errors
+    /// Returns [`CubeError::InvalidWcs`] if pixels are non-square, `distance_pc` is missing
+    /// for `AU` axes, or pixel scales do not match, or propagates [`crate::psf::PsfError`].
+    pub fn match_psf(
+        &self,
+        source: &Psf,
+        target: &Psf,
+        distance_pc: Option<f64>,
+        matching: MatchingOptions,
+        convolve: ConvolveOptions,
+    ) -> Result<Self, CubeError> {
+        let pixel_scale = self.spatial_wcs.square_pixel_scale(distance_pc)?;
+        verify_psf_scale(pixel_scale, source)?;
+        verify_psf_scale(pixel_scale, target)?;
+        let kernel = source.matching_kernel(target, matching)?;
+        self.convolve_with_kernel(&kernel, convolve)
     }
 
     /// Writes the 2D map to a FITS file at `path` (overwriting if it already exists)
@@ -606,5 +694,72 @@ mod tests {
         let _ = fs::remove_file(&cube_path);
         let _ = fs::remove_file(&mom0_path);
         let _ = fs::remove_file(&mom1_path);
+    }
+
+    #[test]
+    fn map2d_convolves_and_matches_tabulated_psfs_with_masked_pixels() {
+        use planetes_ext::types::RMatrix;
+
+        use crate::psf::FourierWindow;
+        use crate::psf::{ConvolveOptions, MatchingOptions, Psf};
+
+        let (ny, nx) = (41, 41);
+        let scale = Angle::from_mas(12.25);
+        let wcs = SpatialWcs::celestial_sin(160.0, -35.0, scale, nx, ny).unwrap();
+
+        let src_psf = Psf::from_beam(
+            Beam::circular(Angle::from_mas(45.0)).unwrap(),
+            scale,
+            Some((31, 31)),
+        )
+        .unwrap();
+        let tgt_psf = Psf::from_beam(
+            Beam::circular(Angle::from_mas(90.0)).unwrap(),
+            scale,
+            Some((31, 31)),
+        )
+        .unwrap();
+
+        let mut img = RMatrix::zeros((ny, nx));
+        img[[20, 28]] = 3.0; // Off-center point source (outside inner working angle).
+        img[[20, 20]] = f64::NAN; // Masked coronagraphic center pixel.
+
+        let map = Map2D::new(img, wcs, "MJy/sr", None).unwrap();
+        let obs = map
+            .convolve_with_psf(&src_psf, None, ConvolveOptions::default())
+            .unwrap();
+        assert!(obs.data()[[20, 20]].is_nan());
+        assert_eq!(obs.unit(), "MJy/sr");
+
+        let matched = obs
+            .match_psf(
+                &src_psf,
+                &tgt_psf,
+                None,
+                MatchingOptions {
+                    window: FourierWindow::SplitCosineBell {
+                        alpha: 0.3,
+                        beta: 0.35,
+                    },
+                    wiener: Some(1e-5),
+                    normalize: true,
+                },
+                ConvolveOptions::default(),
+            )
+            .unwrap();
+        assert!(matched.data()[[20, 20]].is_nan());
+
+        let direct_tgt = map
+            .convolve_with_psf(&tgt_psf, None, ConvolveOptions::default())
+            .unwrap();
+        let mut l1 = 0.0;
+        for y in 0..ny {
+            for x in 0..nx {
+                if matched.data()[[y, x]].is_finite() && direct_tgt.data()[[y, x]].is_finite() {
+                    l1 += (matched.data()[[y, x]] - direct_tgt.data()[[y, x]]).abs();
+                }
+            }
+        }
+        assert!(l1 / 3.0 < 2e-2, "Map2D PSF matching L1 mismatch: {l1}");
     }
 }
