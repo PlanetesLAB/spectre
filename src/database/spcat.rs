@@ -462,6 +462,38 @@ mod tests {
     }
 
     #[test]
+    fn reads_published_cdms_h2nc_028528_seven_quantum_number_records() {
+        // Verbatim rows 1, 6, and 300 from published CDMS c028528.cat (H2NC, QNFMT=2357).
+        let catalog = concat!(
+            "   72188.3280  0.0100 -4.4969 3    0.0091  6 -285282357 1 0 1 2 2 1 3 0 0 0 1 1 1 2\r\n",
+            "   72198.2110  0.0039 -5.0637 3    0.0004  2  285282357 1 0 1 2 2 1 1 0 0 0 1 2 1 2\r\n",
+            "  518594.8061  0.6160 -2.1390 3   62.0614 14  285282357 7 1 6 7 7 0 7 6 1 5 6 6 0 6\r\n",
+        );
+        let lines = cdms::read(catalog.as_bytes(), FrequencyUnit::Megahertz).unwrap();
+        assert_eq!(lines.len(), 3);
+
+        assert!((lines[0].frequency - 72_188.328_0).abs() < 1e-12);
+        assert!((lines[0].frequency_uncertainty - 0.0100).abs() < 1e-12);
+        assert!((lines[0].lgint - (-4.4969)).abs() < 1e-12);
+        assert_eq!(lines[0].degrees_of_freedom, 3);
+        assert!((lines[0].lower_energy.as_wavenumber_cm_inv() - 0.0091).abs() < 1e-12);
+        assert_eq!(lines[0].upper_degeneracy, Some(6));
+        assert_eq!(lines[0].signed_tag, -28_528);
+        assert_eq!(lines[0].species_tag(), 28_528);
+        assert_eq!(lines[0].quantum_number_format, 2357);
+        assert_eq!(lines[0].quantum_numbers, " 1 0 1 2 2 1 3 0 0 0 1 1 1 2");
+
+        assert!((lines[1].frequency - 72_198.211_0).abs() < 1e-12);
+        assert_eq!(lines[1].signed_tag, 28_528);
+        assert_eq!(lines[1].upper_degeneracy, Some(2));
+        assert_eq!(lines[1].quantum_numbers, " 1 0 1 2 2 1 1 0 0 0 1 2 1 2");
+
+        assert!((lines[2].frequency - 518_594.806_1).abs() < 1e-12);
+        assert_eq!(lines[2].upper_degeneracy, Some(14));
+        assert_eq!(lines[2].quantum_numbers, " 7 1 6 7 7 0 7 6 1 5 6 6 0 6");
+    }
+
+    #[test]
     fn reports_fields_on_their_original_line_numbers() {
         let catalog = format!("{JPL_TITLE}\n\n{JPL_WATER}\n{}", &JPL_WATER[..50]);
         let error = jpl::read(catalog.as_bytes()).unwrap_err();
