@@ -882,9 +882,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -894,8 +894,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "planetes-ext"
-version = "1.15.1"
-source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.15.1#362579a14d8c8c4538cd2cdb8e42e8ec8e984ab6"
+version = "1.15.2"
+source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.15.2#398501e64b7957798b6734df1cd026d676fe48f2"
 dependencies = [
  "codata",
  "ndarray",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "spectre"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "clap",
  "codata",

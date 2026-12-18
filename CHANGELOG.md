@@ -2,6 +2,13 @@
 
 All notable changes to `spectre` are documented in this file.
 
+## [2.0.1] - 2026-12-18
+
+### Changed
+
+- Pin `planetes-ext` to `v1.15.2` and update yanked `pin-project-lite` (`0.2.17` to `0.2.19`).
+- Added `cargo-deny` supply-chain configuration (`deny.toml`), a 28-day Cargo dependency cooldown (`.cargo/config.toml`), weekly scheduled audit workflow, `license = "MIT"`, and `publish = false`.
+
 ## [2.0.0] - 2026-12-12
 
 Major release adding tabulated 2D PSFs and regularized Fourier resolution matching, optical/IR 1D spectroscopy extensions, multi-extension IFU cube support, local disk caching in the CLI, full mdBook user documentation, and full published CDMS snapshot verification.
