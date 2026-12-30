@@ -23,9 +23,14 @@ url = { version = "2.5.9", optional = true }
 [features]
 default = ["fitsio-src"]
 # The spectre binary and its network query dependencies.
-cli = ["dep:clap", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio", "dep:url"]
+cli = ["dep:clap", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:url", "serde"]
 # Build and statically link bundled cfitsio from source instead of using a system library.
 fitsio-src = ["fitsio/fitsio-src"]
+# Serde serialization and deserialization for configuration-facing types such as `Beam`.
+serde = ["dep:serde"]
+
+[dev-dependencies]
+serde_json = "1.0.157"
 
 [[bin]]
 name = "spectre"

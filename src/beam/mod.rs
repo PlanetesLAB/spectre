@@ -3,13 +3,25 @@
 
 mod fits;
 
+#[cfg(feature = "serde")]
+use std::borrow::Cow;
 use std::f64::consts::PI;
+#[cfg(feature = "serde")]
+use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use codata::{BOLTZMANN_CONSTANT, SPEED_OF_LIGHT_IN_VACUUM};
 use fitsio::errors::Error as FitsioError;
 use planetes_ext::physics::Blackbody;
 use planetes_ext::types::RMatrix;
+#[cfg(feature = "serde")]
+use serde::de;
+#[cfg(feature = "serde")]
+use serde::de::{MapAccess, Visitor};
+#[cfg(feature = "serde")]
+use serde::ser::SerializeStruct;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::constants::{FWHM_TO_AREA, SIGMA_TO_FWHM};
@@ -562,11 +574,86 @@ fn validate_star_flux(star_flux_jy: f64) -> Result<(), BeamError> {
 
 /// Two-dimensional elliptical Gaussian beam parameterized by its $\mathrm{FWHM}$
 /// major axis, $\mathrm{FWHM}$ minor axis, and position angle (measured East of North).
+///
+/// With the `serde` feature enabled, serializes and deserializes as
+/// `{ major_arcsec, minor_arcsec, pa_deg }` (with `pa_deg` defaulting to $0^\circ$,
+/// rejecting unknown fields and validating via [`Beam::new`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Beam {
     major: Angle,
     minor: Angle,
     pa: Angle,
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for Beam {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("Beam", 3)?;
+        state.serialize_field("major_arcsec", &self.major.as_arcsec())?;
+        state.serialize_field("minor_arcsec", &self.minor.as_arcsec())?;
+        state.serialize_field("pa_deg", &self.pa.as_deg())?;
+        state.end()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for Beam {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BeamVisitor;
+
+        impl<'de> Visitor<'de> for BeamVisitor {
+            type Value = Beam;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a beam with major_arcsec, minor_arcsec, and optional pa_deg")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                const FIELDS: &[&str] = &["major_arcsec", "minor_arcsec", "pa_deg"];
+                let mut major_arcsec = None;
+                let mut minor_arcsec = None;
+                let mut pa_deg = None;
+
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "major_arcsec" => {
+                            if major_arcsec.replace(map.next_value()?).is_some() {
+                                return Err(de::Error::duplicate_field("major_arcsec"));
+                            }
+                        }
+                        "minor_arcsec" => {
+                            if minor_arcsec.replace(map.next_value()?).is_some() {
+                                return Err(de::Error::duplicate_field("minor_arcsec"));
+                            }
+                        }
+                        "pa_deg" => {
+                            if pa_deg.replace(map.next_value()?).is_some() {
+                                return Err(de::Error::duplicate_field("pa_deg"));
+                            }
+                        }
+                        other => return Err(de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let major = major_arcsec.ok_or_else(|| de::Error::missing_field("major_arcsec"))?;
+                let minor = minor_arcsec.ok_or_else(|| de::Error::missing_field("minor_arcsec"))?;
+                let pa = pa_deg.unwrap_or(0.0);
+
+                Beam::new(
+                    Angle::from_arcsec(major),
+                    Angle::from_arcsec(minor),
+                    Angle::from_deg(pa),
+                )
+                .map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "Beam",
+            &["major_arcsec", "minor_arcsec", "pa_deg"],
+            BeamVisitor,
+        )
+    }
 }
 
 impl Beam {
@@ -1708,5 +1795,41 @@ mod tests {
         ));
         assert!(contrast_to_delta_mag(0.0).is_err());
         assert!(sb.contrast(-1.0, beam.area()).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_roundtrips_defaults_and_validates_beam() {
+        // Default pa_deg = 0 when omitted.
+        let beam: Beam =
+            serde_json::from_str(r#"{"major_arcsec": 0.25, "minor_arcsec": 0.15}"#).unwrap();
+        assert!((beam.major().as_arcsec() - 0.25).abs() < 1e-15);
+        assert!((beam.minor().as_arcsec() - 0.15).abs() < 1e-15);
+        assert_eq!(beam.pa().as_deg(), 0.0);
+
+        // Full round-trip with explicit position angle.
+        let explicit = Beam::new(
+            Angle::from_arcsec(0.32),
+            Angle::from_arcsec(0.18),
+            Angle::from_deg(-42.5),
+        )
+        .unwrap();
+        let encoded = serde_json::to_string(&explicit).unwrap();
+        let decoded: Beam = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.approx_eq(explicit, Angle::from_arcsec(1e-12)));
+
+        // Validation: minor > major, negative axis, and unknown fields are rejected.
+        assert!(
+            serde_json::from_str::<Beam>(r#"{"major_arcsec": 0.1, "minor_arcsec": 0.2}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<Beam>(r#"{"major_arcsec": -0.1, "minor_arcsec": 0.1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<Beam>(
+                r#"{"major_arcsec": 0.2, "minor_arcsec": 0.1, "extra": 1.0}"#
+            )
+            .is_err()
+        );
     }
 }
