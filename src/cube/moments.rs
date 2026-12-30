@@ -1,6 +1,8 @@
 use std::path::Path;
 
 use fitsio::FitsFile;
+use fitsio::hdu::DescribesHdu;
+use fitsio::hdu::FitsHdu;
 use fitsio::hdu::HduInfo;
 use fitsio::images::ImageDescription;
 use fitsio::images::ImageType;
@@ -144,7 +146,7 @@ impl Map2D {
     }
 
     /// Writes the 2D map to a FITS file at `path` (overwriting if it already exists)
-    /// with spatial WCS, `BUNIT`, and optional `BMAJ`/`BMIN`/`BPA` keywords.
+    /// with spatial WCS, optional `BUNIT`, and optional `BMAJ`/`BMIN`/`BPA` keywords.
     ///
     /// # Errors
     /// Returns [`CubeError`] if FITS creation or writing fails.
@@ -159,31 +161,56 @@ impl Map2D {
             .overwrite()
             .open()?;
         let primary = fits_file.primary_hdu()?;
+        self.write_to_hdu(&mut fits_file, &primary)
+    }
 
+    /// Appends the 2D map as a named `Double` image extension HDU (`extname`) to an open
+    /// [`FitsFile`], returning the newly created [`FitsHdu`].
+    ///
+    /// # Errors
+    /// Returns [`CubeError`] if creating or writing the extension HDU fails.
+    pub fn write_fits_extension(
+        &self,
+        fits_file: &mut FitsFile,
+        extname: &str,
+    ) -> Result<FitsHdu, CubeError> {
+        let (ny, nx) = self.shape();
+        let desc = ImageDescription {
+            data_type: ImageType::Double,
+            dimensions: &[ny, nx],
+        };
+        let hdu = fits_file.create_image(extname, &desc)?;
+        self.write_to_hdu(fits_file, &hdu)?;
+        Ok(hdu)
+    }
+
+    fn write_to_hdu(&self, fits_file: &mut FitsFile, hdu: &FitsHdu) -> Result<(), CubeError> {
+        let (ny, nx) = self.shape();
         let mut buffer = Vec::with_capacity(ny * nx);
         for y in 0..ny {
             for x in 0..nx {
                 buffer.push(self.data[[y, x]]);
             }
         }
-        primary.write_image(&mut fits_file, &buffer)?;
-        write_spatial_wcs(&mut fits_file, &primary, &self.spatial_wcs)?;
-        primary.write_key(&mut fits_file, "BUNIT", self.unit.as_str())?;
+        hdu.write_image(fits_file, &buffer)?;
+        write_spatial_wcs(fits_file, hdu, &self.spatial_wcs)?;
+        if !self.unit.is_empty() {
+            hdu.write_key(fits_file, "BUNIT", self.unit.as_str())?;
+        }
         if let Some(beam) = self.beam {
-            beam.write_fits_hdu(&mut fits_file, &primary)?;
+            beam.write_fits_hdu(fits_file, hdu)?;
         }
         Ok(())
     }
 
-    /// Reads a 2D FITS map from an open [`FitsFile`].
+    /// Reads a 2D FITS map from `hdu` inside an open [`FitsFile`].
     ///
     /// # Errors
-    /// Returns [`CubeError`] if the primary HDU is not a 2D image or fails WCS/beam parsing.
-    pub fn from_fits_file(fits_file: &mut FitsFile) -> Result<Self, CubeError> {
-        let primary = fits_file.primary_hdu()?;
-        let HduInfo::ImageInfo { shape, .. } = &primary.info else {
+    /// Returns [`CubeError`] if `hdu` is not a 2D image or fails WCS/beam parsing.
+    pub fn from_fits_hdu(fits_file: &mut FitsFile, hdu: &FitsHdu) -> Result<Self, CubeError> {
+        let HduInfo::ImageInfo { shape, .. } = &hdu.info else {
             return Err(CubeError::UnsupportedFitsLayout(
-                "primary HDU is not an image".to_string(),
+                "HDU is not an image".to_string(),
             ));
         };
         let [ny, nx] = *shape.as_slice() else {
@@ -191,12 +218,12 @@ impl Map2D {
                 "expected 2D map, got shape {shape:?}"
             )));
         };
-        let raw: Vec<f64> = primary.read_image(fits_file)?;
+        let raw: Vec<f64> = hdu.read_image(fits_file)?;
         let data = RMatrix::from_shape_vec((ny, nx), raw)
             .map_err(|err| CubeError::Fits(err.to_string()))?;
-        let spatial_wcs = read_spatial_wcs(fits_file, &primary)?;
-        let unit = read_optional_string(fits_file, &primary, "BUNIT")?.unwrap_or_default();
-        let beam = match Beam::from_fits_hdu(fits_file, &primary) {
+        let spatial_wcs = read_spatial_wcs(fits_file, hdu)?;
+        let unit = read_optional_string(fits_file, hdu, "BUNIT")?.unwrap_or_default();
+        let beam = match Beam::from_fits_hdu(fits_file, hdu) {
             Ok(b) => Some(b),
             Err(BeamError::MissingFitsBeam) => None,
             Err(err) => return Err(err.into()),
@@ -209,13 +236,36 @@ impl Map2D {
         })
     }
 
-    /// Opens a 2D FITS map at `path`.
+    /// Reads a 2D FITS map from the primary HDU of an open [`FitsFile`].
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::from_fits_hdu`].
+    pub fn from_fits_file(fits_file: &mut FitsFile) -> Result<Self, CubeError> {
+        let primary = fits_file.primary_hdu()?;
+        Self::from_fits_hdu(fits_file, &primary)
+    }
+
+    /// Opens a 2D FITS map at `path` from the primary HDU.
     ///
     /// # Errors
     /// Returns [`CubeError`] if opening or parsing fails.
     pub fn from_fits_path(path: impl AsRef<Path>) -> Result<Self, CubeError> {
         let mut fits_file = FitsFile::open(path)?;
         Self::from_fits_file(&mut fits_file)
+    }
+
+    /// Opens a FITS file at `path` and reads a 2D map from the specified HDU
+    /// (by 0-based index or extension name, e.g., `"IntMap"` or `"TauMap"`).
+    ///
+    /// # Errors
+    /// Returns [`CubeError`] if opening the file, locating the HDU, or parsing fails.
+    pub fn from_fits_path_hdu<T: DescribesHdu>(
+        path: impl AsRef<Path>,
+        hdu_description: T,
+    ) -> Result<Self, CubeError> {
+        let mut fits_file = FitsFile::open(path)?;
+        let hdu = fits_file.hdu(hdu_description)?;
+        Self::from_fits_hdu(&mut fits_file, &hdu)
     }
 }
 
@@ -761,5 +811,53 @@ mod tests {
             }
         }
         assert!(l1 / 3.0 < 2e-2, "Map2D PSF matching L1 mismatch: {l1}");
+    }
+
+    #[test]
+    fn cube_write_fits_create_appends_map2d_extensions() {
+        use planetes_ext::types::RMatrix;
+
+        let path = temp_fits_path("cube_with_map_ext");
+        let wcs = SpatialWcs::physical_au(-10.0, -10.0, 5.0, 5.0).unwrap();
+        let freq = RVector::linspace(230.0e9, 230.2e9, 3);
+        let axis = SpectralAxis::from_centers(freq, SpectralUnit::Hz).unwrap();
+        let cube = SpectralCube::new(
+            RTensor::from_elem((3, 5, 5), 1.5),
+            axis,
+            wcs.clone(),
+            FluxUnit::ErgPerSPerCm2PerHzPerSr,
+        )
+        .unwrap();
+
+        let int_map = Map2D::new(
+            RMatrix::from_elem((5, 5), 2.25),
+            wcs.clone(),
+            "erg s-1 cm-2 sr-1",
+            None,
+        )
+        .unwrap();
+        let tau_map = Map2D::new(RMatrix::from_elem((5, 5), 0.75), wcs, "", None).unwrap();
+
+        let mut fptr = cube.write_fits_create(&path).unwrap();
+        let primary = fptr.primary_hdu().unwrap();
+        primary
+            .write_key(&mut fptr, "DIST", (100.0_f64, "[pc]"))
+            .unwrap();
+        let _ = int_map.write_fits_extension(&mut fptr, "IntMap").unwrap();
+        let _ = tau_map.write_fits_extension(&mut fptr, "TauMap").unwrap();
+        drop(fptr);
+
+        let rt_cube = SpectralCube::from_fits_path(&path).unwrap();
+        assert_eq!(rt_cube.shape(), (3, 5, 5));
+
+        let rt_int = Map2D::from_fits_path_hdu(&path, "IntMap").unwrap();
+        assert_eq!(rt_int.unit(), "erg s-1 cm-2 sr-1");
+        assert!((rt_int.data()[[2, 3]] - 2.25).abs() < 1e-12);
+
+        let rt_tau = Map2D::from_fits_path_hdu(&path, "TauMap").unwrap();
+        assert_eq!(rt_tau.unit(), "");
+        assert!((rt_tau.data()[[2, 3]] - 0.75).abs() < 1e-12);
+
+        let _ = fs::remove_file(&path);
     }
 }

@@ -122,15 +122,16 @@ impl SpectralCube {
         Self::from_fits_hdu(&mut fits_file, &hdu)
     }
 
-    /// Writes the cube to a FITS file at `path` (overwriting if it already exists).
-    ///
-    /// Writes a 3D `Double` primary HDU in `(n_spec, ny, nx)` order with spatial and
-    /// spectral WCS keywords, `BUNIT`, optional `RESTFRQ`, `NaN`-blanked masked voxels,
-    /// and beam metadata (`BMAJ`/`BMIN`/`BPA` for a single beam or a `BEAMS` binary table).
+    /// Creates a FITS file at `path` (overwriting if it already exists), writes the cube
+    /// as a 3D `Double` primary HDU in `(n_spec, ny, nx)` order with spatial and spectral
+    /// WCS keywords, `BUNIT`, optional `RESTFRQ`, `NaN`-blanked masked voxels, and beam
+    /// metadata (`BMAJ`/`BMIN`/`BPA` for a single beam or a `BEAMS` binary table), and
+    /// returns the open [`FitsFile`] so callers can append extra header keywords or
+    /// extension HDUs without reopening.
     ///
     /// # Errors
     /// Returns [`CubeError`] if FITS creation or writing fails.
-    pub fn write_fits_path(&self, path: impl AsRef<Path>) -> Result<(), CubeError> {
+    pub fn write_fits_create(&self, path: impl AsRef<Path>) -> Result<FitsFile, CubeError> {
         let (n_spec, ny, nx) = self.shape();
         let desc = ImageDescription {
             data_type: ImageType::Double,
@@ -169,6 +170,15 @@ impl SpectralCube {
             None => {}
         }
 
+        Ok(fits_file)
+    }
+
+    /// Writes the cube to a FITS file at `path` (overwriting if it already exists).
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::write_fits_create`].
+    pub fn write_fits_path(&self, path: impl AsRef<Path>) -> Result<(), CubeError> {
+        let _ = self.write_fits_create(path)?;
         Ok(())
     }
 }
