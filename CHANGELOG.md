@@ -2,6 +2,19 @@
 
 All notable changes to `spectre` are documented in this file.
 
+## [2.1.0] - 2026-12-30
+
+### Added
+
+- **Optional `serde` support (`beam`):** Added standalone `serde` feature (implied by `cli`) and direct `Serialize`/`Deserialize` implementations on `Beam` (`{ major_arcsec, minor_arcsec, pa_deg }`, defaulting `pa_deg` to $0^\circ$, rejecting unknown/duplicate fields, and validating via `Beam::new`).
+- **1D `Spectrum` FITS I/O (`spectrum`):** Added `Spectrum::{from_fits_hdu, from_fits_file, from_fits_path, from_fits_path_hdu, write_fits_create, write_fits_path, write_fits_extension}` and matching FITS error variants on `SpectrumError`, sharing spectral WCS and `BUNIT` helpers with `cube`.
+- **Open-handle cube & 2D extension FITS I/O (`cube`):** Added `SpectralCube::write_fits_create` and `Map2D::{write_fits_extension, from_fits_hdu, from_fits_path_hdu}`.
+- **LAMDA label lookup (`database::lamda`):** Added `LamdaData::{find_level_by_label, find_transition_by_labels}` and `LamdaError::{LevelNotFound, AmbiguousLevel, TransitionNotFound}`.
+
+### Changed
+
+- Pin `planetes-ext` to `v1.17.0`.
+
 ## [2.0.1] - 2026-12-18
 
 ### Changed
