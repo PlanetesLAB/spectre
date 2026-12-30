@@ -27,6 +27,15 @@ pub enum LamdaError {
 
     #[error("Float parse error: {0}")]
     ParseFloat(#[from] ParseFloatError),
+
+    #[error("no level with label {0:?}")]
+    LevelNotFound(String),
+
+    #[error("level label {0:?} is not unique")]
+    AmbiguousLevel(String),
+
+    #[error("no radiative transition connecting levels {upper:?} and {lower:?}")]
+    TransitionNotFound { upper: String, lower: String },
 }
 
 /// Catalogue identifiers and quantum numbers for one LAMDA level.
@@ -108,6 +117,49 @@ impl LamdaData {
     #[must_use]
     pub fn level_index(&self, id: usize) -> Option<usize> {
         id.checked_sub(1).filter(|&idx| idx < self.levels.len())
+    }
+
+    /// Resolves a level quantum-number label (whitespace-normalized) to its unique
+    /// 1-based LAMDA level identifier (`id`).
+    ///
+    /// # Errors
+    /// Returns [`LamdaError::LevelNotFound`] if no level matches or
+    /// [`LamdaError::AmbiguousLevel`] if more than one level carries the same label.
+    pub fn find_level_by_label(&self, label: &str) -> Result<usize, LamdaError> {
+        let normalized = normalize_label(label);
+        let mut matches = self
+            .level_metadata
+            .iter()
+            .filter(|meta| meta.label == normalized);
+        match (matches.next(), matches.next()) {
+            (Some(meta), None) => Ok(meta.id),
+            (Some(_), Some(_)) => Err(LamdaError::AmbiguousLevel(normalized)),
+            (None, _) => Err(LamdaError::LevelNotFound(normalized)),
+        }
+    }
+
+    /// Finds the 0-based index in [`Self::radset`] of the radiative transition connecting
+    /// the levels named `upper_label` and `lower_label` (matching either ordering of
+    /// `(up, low)` after whitespace normalization).
+    ///
+    /// # Errors
+    /// Returns [`LamdaError::LevelNotFound`] or [`LamdaError::AmbiguousLevel`] if either
+    /// level label cannot be resolved uniquely, or [`LamdaError::TransitionNotFound`] if
+    /// no radiative transition links the two levels.
+    pub fn find_transition_by_labels(
+        &self,
+        upper_label: &str,
+        lower_label: &str,
+    ) -> Result<usize, LamdaError> {
+        let ia = self.find_level_by_label(upper_label)?;
+        let ib = self.find_level_by_label(lower_label)?;
+        self.radset
+            .iter()
+            .position(|r| (r.up, r.low) == (ia, ib) || (r.up, r.low) == (ib, ia))
+            .ok_or_else(|| LamdaError::TransitionNotFound {
+                upper: normalize_label(upper_label),
+                lower: normalize_label(lower_label),
+            })
     }
 
     /// Evaluates the direct level-sum partition function at `temperature_k` (in $\mathrm{K}$):
@@ -438,6 +490,10 @@ impl LamdaData {
     }
 }
 
+fn normalize_label(label: &str) -> String {
+    label.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::LamdaData;
@@ -553,5 +609,45 @@ X
         let expected = data.levels()[0].weight * (-data.levels()[0].energy.as_kelvin() / t).exp()
             + data.levels()[1].weight * (-data.levels()[1].energy.as_kelvin() / t).exp();
         assert!((data.partition_function(t) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn finds_levels_and_transitions_by_normalized_labels() {
+        let file = "\
+!MOLECULE
+CO
+!MOLECULAR WEIGHT
+28.0
+!NUMBER OF ENERGY LEVELS
+3
+!LEVEL + ENERGIES(cm^-1) + WEIGHT + J
+1 0.0 1.0 0_0
+2 3.845 3.0 1_0  a
+3 11.535 5.0 2_0
+!NUMBER OF RADIATIVE TRANSITIONS
+2
+!TRANS + UP + LOW + EINSTEINA(s^-1) + FREQ(GHz) + E_u(K)
+1 2 1 7.203e-8 115.2712 5.53
+2 3 2 6.910e-7 230.5380 16.60
+";
+        let data = LamdaData::from_reader(file.as_bytes()).unwrap();
+        assert_eq!(data.find_level_by_label(" 1_0   a ").unwrap(), 2);
+        assert_eq!(data.find_transition_by_labels("2_0", "1_0 a").unwrap(), 1);
+        assert_eq!(data.find_transition_by_labels("0_0", "1_0 a").unwrap(), 0);
+        assert!(matches!(
+            data.find_level_by_label("9_9"),
+            Err(LamdaError::LevelNotFound(_))
+        ));
+        assert!(matches!(
+            data.find_transition_by_labels("2_0", "0_0"),
+            Err(LamdaError::TransitionNotFound { .. })
+        ));
+
+        let dup = file.replace("3 11.535 5.0 2_0", "3 11.535 5.0 0_0");
+        let dup_data = LamdaData::from_reader(dup.as_bytes()).unwrap();
+        assert!(matches!(
+            dup_data.find_level_by_label("0_0"),
+            Err(LamdaError::AmbiguousLevel(_))
+        ));
     }
 }
