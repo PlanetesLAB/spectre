@@ -2,11 +2,13 @@
 //! and line measurements.
 
 mod echelle;
+mod fits;
 mod frames;
 mod lsf;
 mod refraction;
 
 use codata::SPEED_OF_LIGHT_IN_VACUUM;
+use fitsio::errors::Error as FitsioError;
 use planetes_ext::arrays::CompensatedSum;
 use planetes_ext::arrays::{mad_std, median_in_place};
 use planetes_ext::linalg::solve_linear;
@@ -14,6 +16,11 @@ use planetes_ext::types::{BVector, RMatrix, RVector};
 use thiserror::Error;
 
 use crate::constants::SIGMA_TO_FWHM;
+
+pub(crate) use fits::{
+    bunit_to_fits_str, parse_bunit_with_scale, read_optional_f64, read_optional_string,
+    read_spectral_axis, write_spectral_axis,
+};
 
 pub use echelle::EchelleMergeOptions;
 pub use echelle::MergeWeighting;
@@ -71,6 +78,24 @@ pub enum SpectrumError {
 
     #[error("insufficient unmasked channels: {0}")]
     InsufficientChannels(&'static str),
+
+    #[error("invalid WCS metadata: {0}")]
+    InvalidWcs(&'static str),
+
+    #[error("unsupported FITS spectrum layout: {0}")]
+    UnsupportedFitsLayout(String),
+
+    #[error("unsupported FITS unit `{0}`")]
+    UnsupportedFitsUnit(String),
+
+    #[error("FITS error: {0}")]
+    Fits(String),
+}
+
+impl From<FitsioError> for SpectrumError {
+    fn from(err: FitsioError) -> Self {
+        Self::Fits(err.to_string())
+    }
 }
 
 /// Physical unit of a one-dimensional spectral axis.
