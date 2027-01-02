@@ -5,16 +5,16 @@ use std::io::Write;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::args::OutputFormat;
-use crate::args::SplatalogueArgs;
-use crate::args::nonnegative_range;
-use crate::cache::CacheConfig;
-use crate::format::{Column, Table};
-use crate::http::HttpClient;
-use crate::suggest::{closest_matches, format_did_you_mean};
+use crate::cli::args::OutputFormat;
+use crate::cli::args::SplatalogueArgs;
+use crate::cli::args::nonnegative_range;
+use crate::cli::cache::CacheConfig;
+use crate::cli::format::{Column, Table};
+use crate::cli::http::HttpClient;
+use crate::cli::suggest::{closest_matches, format_did_you_mean};
 
 const SPLATALOGUE_URL: &str = "https://splatalogue.online/splata-slap/advanceded/false";
-const SPECIES_JSON: &str = include_str!("../../../resources/splat-species.json");
+const SPECIES_JSON: &str = include_str!("../../resources/splat-species.json");
 
 #[derive(Debug, Deserialize)]
 struct SpeciesCatalog {
@@ -37,7 +37,7 @@ struct SpeciesEntry {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawSplatalogueRow {
+pub struct RawSplatalogueRow {
     species_id: Option<u64>,
     #[serde(default)]
     name: Option<String>,
@@ -152,7 +152,7 @@ fn load_species_entries() -> Result<Vec<SpeciesEntry>, Box<dyn Error>> {
     Ok(entries)
 }
 
-fn resolve_species(query: &str) -> Result<(Vec<String>, Option<String>), Box<dyn Error>> {
+pub fn resolve_species(query: &str) -> Result<(Vec<String>, Option<String>), Box<dyn Error>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err("expected a non-empty --species filter".into());
@@ -223,16 +223,16 @@ fn resolve_species(query: &str) -> Result<(Vec<String>, Option<String>), Box<dyn
 
 #[derive(Debug, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
-struct LineListFlags {
-    jpl: bool,
-    cdms: bool,
-    lovas: bool,
-    slaim: bool,
-    toyama: bool,
-    osu: bool,
-    recomb: bool,
-    topmodel: bool,
-    rfi: bool,
+pub struct LineListFlags {
+    pub jpl: bool,
+    pub cdms: bool,
+    pub lovas: bool,
+    pub slaim: bool,
+    pub toyama: bool,
+    pub osu: bool,
+    pub recomb: bool,
+    pub topmodel: bool,
+    pub rfi: bool,
 }
 
 impl LineListFlags {
@@ -269,7 +269,7 @@ const KNOWN_LINELISTS: [&str; 9] = [
     "jpl", "cdms", "lovas", "slaim", "toyama", "osu", "recomb", "topmodel", "rfi",
 ];
 
-fn parse_linelists(requested: &[String]) -> Result<LineListFlags, Box<dyn Error>> {
+pub fn parse_linelists(requested: &[String]) -> Result<LineListFlags, Box<dyn Error>> {
     if requested.is_empty() {
         return Ok(LineListFlags::all());
     }
@@ -457,7 +457,7 @@ fn build_request_body(
     Ok(serde_json::to_vec(&envelope)?)
 }
 
-fn parse_response(bytes: &[u8]) -> Result<Vec<RawSplatalogueRow>, Box<dyn Error>> {
+pub fn parse_response(bytes: &[u8]) -> Result<Vec<RawSplatalogueRow>, Box<dyn Error>> {
     let rows: Vec<RawSplatalogueRow> = serde_json::from_slice(bytes)?;
     Ok(rows
         .into_iter()
@@ -465,7 +465,7 @@ fn parse_response(bytes: &[u8]) -> Result<Vec<RawSplatalogueRow>, Box<dyn Error>
         .collect())
 }
 
-fn build_table(source: String, note: Option<String>, rows: &[RawSplatalogueRow]) -> Table {
+pub fn build_table(source: String, note: Option<String>, rows: &[RawSplatalogueRow]) -> Table {
     let columns = vec![
         Column {
             label: "species",
@@ -591,74 +591,4 @@ fn strip_tags(input: &str) -> String {
         }
     }
     output.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::args::OutputFormat;
-
-    use super::{build_table, parse_linelists, parse_response, resolve_species};
-
-    #[test]
-    fn resolves_species_names_ids_and_suggests_close_matches() {
-        let (ids, note) = resolve_species("204,4").unwrap();
-        assert_eq!(ids, vec!["204", "4"]);
-        assert_eq!(note, None);
-
-        let (co_ids, co_note) = resolve_species("CO").unwrap();
-        assert!(co_ids.contains(&"204".to_owned()));
-        assert!(co_note.unwrap().contains("resolved species \"CO\""));
-
-        let err = resolve_species("Formldehyde").unwrap_err().to_string();
-        assert!(err.contains("did you mean:"));
-        assert!(err.contains("Formaldehyde"));
-    }
-
-    #[test]
-    fn validates_linelist_names_with_suggestions() {
-        let flags = parse_linelists(&["cdms".to_owned(), "jpl".to_owned()]).unwrap();
-        assert!(flags.cdms && flags.jpl && !flags.lovas);
-
-        let err = parse_linelists(&["cdm".to_owned()])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("did you mean: cdms?"));
-    }
-
-    #[test]
-    fn parses_splatalogue_json_fixture_and_formats_linelist_column() {
-        let payload = br#"[
-            {
-                "species_id": 204,
-                "name": "CO <font color=\"red\">v = 0</font>",
-                "chemical_name": "Carbon Monoxide",
-                "resolved_QNs": "1-0",
-                "linelist": "CDMS",
-                "orderedfreq": 115271.2018,
-                "aij": -7.14246,
-                "intintensity": "-5.0105",
-                "lower_state_energy_K": 0.0,
-                "upper_state_energy_K": 5.53211,
-                "upperStateDegen": "3"
-            },
-            {
-                "species_id": null,
-                "name": null,
-                "chemical_name": null,
-                "linelist": null
-            }
-        ]"#;
-        let rows = parse_response(payload).unwrap();
-        assert_eq!(rows.len(), 1);
-
-        let mut output = Vec::new();
-        build_table("Splatalogue (fixture)".to_owned(), None, &rows)
-            .write(OutputFormat::Tsv, &mut output)
-            .unwrap();
-        let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("species\tchemical_name\tfreq_mhz\tquanta\tlinelist\t"));
-        assert!(text.contains(
-            "CO v = 0\tCarbon Monoxide\t115271.2018\t1-0\tCDMS\t-7.14246\t-5.0105\t0.0000\t5.5321\t3\n"
-        ));
-    }
 }

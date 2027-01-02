@@ -8,7 +8,7 @@ use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
 
-use crate::cache::CacheConfig;
+use crate::cli::cache::CacheConfig;
 
 #[derive(Debug, Error)]
 pub enum HttpError {

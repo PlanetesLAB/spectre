@@ -7,6 +7,8 @@
 )]
 
 pub mod beam;
+#[cfg(feature = "cli")]
+pub mod cli;
 pub mod constants;
 pub mod cube;
 pub mod database;

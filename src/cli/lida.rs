@@ -7,17 +7,16 @@ use std::path::{Path, PathBuf};
 
 use url::Url;
 
-use spectre::database::lida;
-use spectre::database::lida::Quantity;
-use spectre::database::lida::Spectrum;
-
-use crate::args::LidaArgs;
-use crate::args::OutputFormat;
-use crate::args::nonnegative_range;
-use crate::cache::CacheConfig;
-use crate::format::{Column, Table};
-use crate::http::HttpClient;
-use crate::suggest::{closest_matches, format_did_you_mean};
+use crate::cli::args::LidaArgs;
+use crate::cli::args::OutputFormat;
+use crate::cli::args::nonnegative_range;
+use crate::cli::cache::CacheConfig;
+use crate::cli::format::{Column, Table};
+use crate::cli::http::HttpClient;
+use crate::cli::suggest::{closest_matches, format_did_you_mean};
+use crate::database::lida;
+use crate::database::lida::Quantity;
+use crate::database::lida::Spectrum;
 
 const LIDA_HOST: &str = "icedb.strw.leidenuniv.nl";
 const MAX_DETAIL_FETCHES: usize = 5;
@@ -29,26 +28,26 @@ enum LidaSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CatalogEntry {
-    id: String,
-    detail_path: String,
-    analogue: String,
-    spectral_range: String,
-    author: String,
+pub struct CatalogEntry {
+    pub id: String,
+    pub detail_path: String,
+    pub analogue: String,
+    pub spectral_range: String,
+    pub author: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct ExportItem {
-    temperature_k: Option<f64>,
-    label: String,
-    filename: String,
-    url: String,
+pub struct ExportItem {
+    pub temperature_k: Option<f64>,
+    pub label: String,
+    pub filename: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct EntryDetail {
-    citation: String,
-    exports: Vec<ExportItem>,
+pub struct EntryDetail {
+    pub citation: String,
+    pub exports: Vec<ExportItem>,
 }
 
 pub fn run(
@@ -338,7 +337,7 @@ fn fetch_catalog(
     Ok(parse_catalog_html(&html, quantity))
 }
 
-fn parse_catalog_html(html: &str, quantity: Quantity) -> Vec<CatalogEntry> {
+pub fn parse_catalog_html(html: &str, quantity: Quantity) -> Vec<CatalogEntry> {
     let row_marker = match quantity {
         Quantity::Absorbance => r#"<tr class="analogue">"#,
         Quantity::RefractiveIndexReal | Quantity::RefractiveIndexImaginary => {
@@ -381,7 +380,7 @@ fn parse_catalog_html(html: &str, quantity: Quantity) -> Vec<CatalogEntry> {
     entries
 }
 
-fn match_analogues<'a>(entries: &'a [CatalogEntry], query: &str) -> Vec<&'a CatalogEntry> {
+pub fn match_analogues<'a>(entries: &'a [CatalogEntry], query: &str) -> Vec<&'a CatalogEntry> {
     let trimmed = query.trim();
     let pure_query = format!("pure {trimmed}");
     let exact: Vec<&CatalogEntry> = entries
@@ -401,7 +400,7 @@ fn match_analogues<'a>(entries: &'a [CatalogEntry], query: &str) -> Vec<&'a Cata
         .collect()
 }
 
-fn parse_detail_html(html: &str, quantity: Quantity) -> EntryDetail {
+pub fn parse_detail_html(html: &str, quantity: Quantity) -> EntryDetail {
     let citation = html
         .split_once("<By>")
         .and_then(|(_, after)| after.split_once("</By>"))
@@ -437,7 +436,7 @@ fn parse_detail_html(html: &str, quantity: Quantity) -> EntryDetail {
     EntryDetail { citation, exports }
 }
 
-fn matches_optical_quantity(label: &str, quantity: Quantity) -> bool {
+pub fn matches_optical_quantity(label: &str, quantity: Quantity) -> bool {
     let upper = label.to_ascii_uppercase();
     match quantity {
         Quantity::Absorbance => true,
@@ -555,7 +554,7 @@ fn load_source(
     }
 }
 
-fn lida_filename_url(filename: &str, quantity: Quantity) -> Option<String> {
+pub fn lida_filename_url(filename: &str, quantity: Quantity) -> Option<String> {
     let (id, temperature) = filename.strip_suffix("K.txt")?.split_once('_')?;
     let digits = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
     let valid_temperature = match temperature.split_once('.') {
@@ -599,153 +598,4 @@ fn download_lida(
     let spectrum =
         lida::read(bytes.as_slice(), quantity).map_err(|error| format!("{url}: {error}"))?;
     Ok((spectrum, bytes))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::env;
-    use std::fs;
-    use std::time::SystemTime;
-    use std::time::UNIX_EPOCH;
-
-    use spectre::database::lida::Quantity;
-
-    use crate::args::LidaArgs;
-    use crate::args::{LidaQuantity, OutputFormat};
-
-    use super::{
-        lida_filename_url, match_analogues, matches_optical_quantity, parse_catalog_html,
-        parse_detail_html, run,
-    };
-
-    #[test]
-    fn resolves_published_lida_filenames() {
-        for (filename, quantity, expected) in [
-            (
-                "11_15.0K.txt",
-                Quantity::Absorbance,
-                "https://icedb.strw.leidenuniv.nl/spectrum/download/11/11_15.0K.txt",
-            ),
-            (
-                "2_30.0K.txt",
-                Quantity::RefractiveIndexReal,
-                "https://icedb.strw.leidenuniv.nl/spectrum_nval/download/2/2_30.0K.txt",
-            ),
-            (
-                "15_10.0K.txt",
-                Quantity::RefractiveIndexImaginary,
-                "https://icedb.strw.leidenuniv.nl/spectrum_nval/download/15/15_10.0K.txt",
-            ),
-        ] {
-            assert_eq!(
-                lida_filename_url(filename, quantity).as_deref(),
-                Some(expected)
-            );
-        }
-    }
-
-    #[test]
-    fn keeps_local_paths_and_other_names_out_of_remote_lookup() {
-        for input in [
-            "./11_15.0K.txt",
-            "data/11_15.0K.txt",
-            "11_15.0.0K.txt",
-            "hcooh.txt",
-            "11_15.0K.txt.gz",
-        ] {
-            assert_eq!(lida_filename_url(input, Quantity::Absorbance), None);
-        }
-    }
-
-    #[test]
-    fn parses_lida_catalog_and_detail_metadata() {
-        let catalog_html = r#"
-            <tr class="analogue">
-              <td class="name"><a href="/data/1" class="name">Pure $\ce{HCOOH}$</a></td>
-              <td><a href="/data/1">379 - 6001 @ 0.96 cm<sup>-1</sup></a></td>
-              <td><a href="/data/1">Suzanne Bisschop</a></td>
-            </tr>
-            <tr class="analogue">
-              <td class="name"><a href="/data/5" class="name">$\ce{HCOOH}$ 20% + $\ce{H2O}$ 80%</a></td>
-              <td><a href="/data/5">400 - 4000 @ 0.96 cm<sup>-1</sup></a></td>
-              <td><a href="/data/5">Suzanne Bisschop</a></td>
-            </tr>
-        "#;
-        let entries = parse_catalog_html(catalog_html, Quantity::Absorbance);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].analogue, "Pure HCOOH");
-        assert_eq!(entries[1].analogue, "HCOOH 20% + H2O 80%");
-        assert_eq!(match_analogues(&entries, "HCOOH").len(), 1);
-        assert_eq!(match_analogues(&entries, "H2O").len(), 1);
-
-        let detail_html = r#"
-            <h3>Paper</h3>
-            <p><By>Jiao He, DOI: 10.3847/1538-4357/ac3fbb</By></p>
-            <ul>
-              <li>30.0 K (Warm-up N): <a href="/spectrum_nval/download/2/2_30.0K.txt">TXT</a></li>
-              <li>30.0 K (Warm-up K): <a href="/spectrum_nval/download/6/6_30.0K.txt">TXT</a></li>
-            </ul>
-        "#;
-        let detail = parse_detail_html(detail_html, Quantity::RefractiveIndexReal);
-        assert_eq!(detail.citation, "Jiao He, DOI: 10.3847/1538-4357/ac3fbb");
-        assert_eq!(detail.exports.len(), 2);
-        assert_eq!(detail.exports[0].temperature_k, Some(30.0));
-        assert_eq!(detail.exports[0].filename, "2_30.0K.txt");
-        assert!(matches_optical_quantity(
-            &detail.exports[0].label,
-            Quantity::RefractiveIndexReal
-        ));
-        assert!(!matches_optical_quantity(
-            &detail.exports[1].label,
-            Quantity::RefractiveIndexReal
-        ));
-    }
-
-    #[test]
-    fn queries_local_lida_fixture_with_wavenumber_filter() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = env::temp_dir().join(format!("spectre-lida-test-{unique}.txt"));
-        fs::write(
-            &path,
-            "500.0\t0.01\n1000.0\t0.15\n1500.0\t0.25\n2500.0\t0.05\n",
-        )
-        .unwrap();
-
-        let args = LidaArgs {
-            quantity: LidaQuantity::Absorbance,
-            source: Some(path.as_os_str().to_owned()),
-            min: Some(900.0),
-            max: Some(1600.0),
-            catalog: false,
-            analogue: None,
-            temp: None,
-            min_temp: None,
-            max_temp: None,
-            save: None,
-        };
-        let mut output = Vec::new();
-        run(
-            &args,
-            OutputFormat::Tsv,
-            &crate::cache::CacheConfig::disabled(),
-            &mut output,
-        )
-        .unwrap();
-        fs::remove_file(&path).unwrap();
-
-        let text = String::from_utf8(output).unwrap();
-        assert_eq!(
-            text,
-            format!(
-                "# source: LIDA ({})\n\
-                 wavenumber_cm_inv\tabsorbance\n\
-                 1000\t0.15\n\
-                 1500\t0.25\n",
-                path.display()
-            )
-        );
-    }
 }
